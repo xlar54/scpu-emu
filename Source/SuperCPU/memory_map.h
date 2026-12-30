@@ -51,10 +51,10 @@
 
 // m_Bank0Accesses and m_FastAccesses are read by NOTHING in the firmware. The
 // references under Source/ are: this header, the constructor and reset() in
-// memory_map.cpp, and two further increments in readAbove()/writeAbove()
-// (memory_map.cpp:60,100) which this macro deliberately leaves ALONE -- those
-// are the cold out-of-line bank>=1 paths, so gating them would buy nothing and
-// the counters simply stay partial in the firmware, where nobody reads them.
+// memory_map.cpp, and two further increments in readAbove()/writeAbove(),
+// which since K518 go through this macro too: they were left unconditional
+// as "cold out-of-line bank>=1 paths", and for a native 65816 game running
+// from banks 1-4 (Galaxy Rescue) they are anything but cold.
 // The only readers are in Tests/SuperCPU/test_memory_map.cpp. Contrast
 // m_RamWrites, which Source/App/boot.cpp:1252 and :2303 DO report and which
 // therefore stays unconditional.
@@ -110,6 +110,12 @@ public:
 	// touch.
 	u64 interruptContext()
 		{ return m_Bank0 ? m_Bank0->interruptContext() : 0; }
+	void noteIRQTaken() { if ( m_Bank0 ) m_Bank0->noteIRQTaken(); }	// K523
+	// K523 operand window; see CC64Memory::readWindow. Bank 0 only.
+	__attribute__((always_inline)) const u8 *readWindow( scpu_addr_t addr, u32 n ) const
+		{ return ( addr < 0x010000 && m_Bank0 ) ? m_Bank0->readWindow( (u16)addr, n ) : nullptr; }
+	// The read8() the window replaced counted itself; host tests assert on it.
+	void noteWindowRead() { SCPU_COUNT_ACCESS( m_Bank0Accesses ); }
 
 	u16 rerouteVector( u16 addr )
 	{
@@ -201,6 +207,7 @@ public:
 	// slow mode; the latter may be in a serial wait even after the activity
 	// timer has expired.
 	bool fineTicksRequired() const { return m_Bank0 && m_Bank0->fineTicksRequired(); }
+	bool fineTicksFlag() const { return m_Bank0 && m_Bank0->fineTicksFlag(); }	// K521
 	bool nmiAsserted() override { return m_Bank0 ? m_Bank0->nmiFast() : false; }
 	void tick( u32 nCycles ) override { if ( m_Bank0 ) m_Bank0->tickFast( nCycles ); }
 	void tickPhaseTrim( s32 c64Cycles ) override { if ( m_Bank0 ) m_Bank0->tickPhaseTrim( c64Cycles ); }
@@ -229,10 +236,11 @@ public:
 	u64 m_FastAccesses;
 
 private:
-	// Bank 1's first two bytes alias the C64 CPU port. Keep that hardware
-	// exception out of the always-inlined common accessor: inlining readFast /
-	// writeFast here replicated the entire bank-0 path through many opcode
-	// handlers even though ordinary bank-1 code never touches those bytes.
+	// Bank 1's first two bytes alias the two bank-0 SRAM bytes under the CPU
+	// port (the raw $00/$01 storage, not the port itself -- see memory_map.cpp).
+	// Keep that hardware exception out of the always-inlined common accessor:
+	// inlining the bank-0 path here replicated it through many opcode handlers
+	// even though ordinary bank-1 code never touches those bytes.
 	__attribute__((noinline, cold)) u8 readBank1Port( u16 offset );
 	__attribute__((noinline, cold)) void writeBank1Port( u16 offset, u8 value );
 

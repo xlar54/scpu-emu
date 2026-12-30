@@ -193,10 +193,19 @@ public:
 	// in stable order for a hidden-window drain. A base of 0xFFFFFFFF disables
 	// that display-region deferral.
 	// The IMirrorSink flushUpTo() delegates here with both policies disabled.
+	// K510 aheadRow: the first text row (0-24) of the active matrix/bitmap
+	// that the beam has NOT yet reached. Active-region bytes in rows at or
+	// below it are delivered -- the VIC will fetch the new value this frame,
+	// which is the visibility an immediate write has on the real machine --
+	// and rows the beam has passed stay deferred to the border, where they
+	// are equally invisible until next frame. 0xFFFFFFFF keeps every active
+	// byte deferred (the pre-K510 rule); 0 makes the whole region eligible.
+	// The matrix ring's tail beyond row 24 is never ahead of the beam.
 	u32 flushUpToPolicy( u32 maxBytes, bool deferHot,
 	                     u32 screenBase = 0xFFFFFFFF,
 	                     u32 bitmapBase = 0xFFFFFFFF,
-	                     bool stageMapRefresh = true );
+	                     bool stageMapRefresh = true,
+	                     u32 aheadRow = 0xFFFFFFFF );
 
 	// Hidden-window priority path: deliver only dirty bytes in [base,base+len),
 	// retaining every other FIFO entry. This lets a screen matrix converge in
@@ -279,6 +288,10 @@ public:
 
 	// --- statistics -------------------------------------------------------
 	u64 m_WritesAccepted;	// writes that the policy said to mirror
+	// Host diagnostics only: called for every accepted, non-eliminated write
+	// before it is queued. Never set on the card.
+	void ( *m_AcceptTap )( void *ctx, u16 addr ) = 0;
+	void *m_AcceptTapContext = 0;
 	u64 m_WritesEliminated;	// writes dropped because DRAM already held the value
 	u64 m_RelocForwarded;	// under-I/O writes redirected to a relocated block
 	u64 m_RelocShielded;	// program writes into stolen blocks, suppressed
@@ -317,7 +330,8 @@ private:
 	u32 flushSelectedChunk( u32 maxBytes, bool deferHot, u32 displayBase,
 	                        u32 displayLen, bool displayOnly,
 	                        u32 displayBase2 = 0xFFFFFFFF,
-	                        u32 displayLen2 = 0 );
+	                        u32 displayLen2 = 0,
+	                        u32 aheadRow = 0xFFFFFFFF );
 	void servicePendingMapRefresh( u32 maxBytes );
 	u32 pendingMapRefreshBytes() const;
 	bool pendingMapRefreshInRange( u32 base, u32 len, u32 *count = 0 ) const;
@@ -412,22 +426,40 @@ private:
 	{
 		return !deferHot || !m_HotBlocks || m_HotBlocksGeneration;
 	}
+	u32 m_NoProgressAheadRow = 0xFFFFFFFF;
+	// K524: length of the second in-picture display range, and whether its
+	// bytes may be delivered by text row ahead of the beam (a bitmap) or
+	// must wait whole for the border (a character set).
+	u32  m_GraphicsLen = 8000;
+	bool m_GraphicsRowAhead = true;
+public:
+	void setGraphicsRange( u32 len, bool rowAhead )
+	{
+		if ( len == m_GraphicsLen && rowAhead == m_GraphicsRowAhead ) return;
+		m_GraphicsLen = len;
+		m_GraphicsRowAhead = rowAhead;
+		m_NoProgressValid = false;
+	}
+private:
 	bool noProgressCacheMatches( bool deferHot, u32 screenBase,
-	                             u32 bitmapBase ) const
+	                             u32 bitmapBase, u32 aheadRow ) const
 	{
 		if ( !m_NoProgressValid
 		     || m_NoProgressQueueGeneration != m_QueueGeneration
 		     || m_NoProgressDeferHot != deferHot
 		     || m_NoProgressScreenBase != screenBase
-		     || m_NoProgressBitmapBase != bitmapBase )
+		     || m_NoProgressBitmapBase != bitmapBase
+		     || m_NoProgressAheadRow != aheadRow )
 			return false;
 		return !deferHot || !m_HotBlocks
 		    || ( m_HotBlocksGeneration
 		         && m_NoProgressHotGeneration == *m_HotBlocksGeneration );
 	}
-	void rememberNoProgress( bool deferHot, u32 screenBase, u32 bitmapBase )
+	void rememberNoProgress( bool deferHot, u32 screenBase, u32 bitmapBase,
+	                         u32 aheadRow )
 	{
 		if ( !canCacheNoProgress( deferHot ) ) return;
+		m_NoProgressAheadRow = aheadRow;
 		m_NoProgressDeferHot = deferHot;
 		m_NoProgressQueueGeneration = m_QueueGeneration;
 		m_NoProgressHotGeneration = m_HotBlocksGeneration

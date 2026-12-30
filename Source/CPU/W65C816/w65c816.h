@@ -126,6 +126,7 @@ public:
 	u32  stepNoTick();
 	u64  run( u64 nCycles ) override;
 	void requestRunBreak() override { m_RunBreak = true; }
+	bool irqEnabled() const override { return ( m_P & 0x04 ) == 0; }
 	u64  cycles() const override { return m_Cycles; }
 	scpu_addr_t pc() const override { return ( (u32)m_PBR << 16 ) | m_PC; }
 	u16  stackPointer() const override { return m_S; }
@@ -447,6 +448,12 @@ private:
 	// accessors, defined in w65c816.cpp above stepInner(). See the fast
 	// switch there for why they exist.
 	inline u8   f8E();
+	inline u8   f8W( const u8 *&ip );	// K523 operand window
+#ifdef SCPU_HOST_BUILD
+public:
+	static bool s_NoFastPath;		// K525: tests force the generic path to compare against
+private:
+#endif
 	inline u8   rd8E( u32 addr );
 	inline void wr8E( u32 addr, u8 v );
 	inline void pushE8( u8 v );

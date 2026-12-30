@@ -309,6 +309,27 @@ __attribute__((always_inline)) inline u8 CW65C816::f8E()
 	return v;
 }
 
+#ifdef SCPU_HOST_BUILD
+bool CW65C816::s_NoFastPath = false;
+#endif
+
+// K523: an operand byte through the instruction's window when there is one.
+// Exactly f8E() otherwise. The precise-timeline counter advances as
+// preciseTimelineBeforeAccessArmed would for an operand fetch (cycles 2 and
+// 3 return before its capability query); anything later takes the full path.
+__attribute__((always_inline)) inline u8 CW65C816::f8W( const u8 *&ip )
+{
+	if ( !ip ) return f8E();
+	if ( __builtin_expect( m_PreciseAccessTimeline, false ) )
+	{
+		if ( m_PreciseAccessCycle >= 3 ) { ip++; return f8E(); }
+		++m_PreciseAccessCycle;
+	}
+	m_FastBus->noteWindowRead();
+	m_PC = (u16)( m_PC + 1 );
+	return *ip++;
+}
+
 // E-mode "old" stack: S stays inside page 1, exactly as push8/pull8 do
 // when m_E is set.
 __attribute__((always_inline)) inline void CW65C816::pushE8( u8 v )
@@ -511,6 +532,8 @@ u32 CW65C816::stepInner()
 		// LEAVING and the S we are leaving it with, not the vector.
 		noteInterruptEntry( false );
 		noteInterruptContext( freshSample, carriedLine );
+		// K523: delivery state, never behind the diagnostic ring's freeze.
+		if ( m_FastBus ) m_FastBus->noteIRQTaken();
 		const u32 c = m_E ? 7 : 8;
 		serviceInterrupt( W65_VEC_NATIVE_IRQ, W65_VEC_EMU_IRQ, false );
 		// Which RUNG this interrupt entered. Mario re-points $FFFE three times
@@ -540,7 +563,22 @@ u32 CW65C816::stepInner()
 	// mask a no-op.
 	// If f8E() ever acquires a genuine dependency on m_E, this line has to go
 	// back to fetch8() or grow its own always_inline twin.
-	const u8 opcode = f8E();
+	// K523: one window for the opcode and up to three operand bytes. The
+	// opcode read skips the precise-timeline hook: at this point the hook
+	// still carries the PREVIOUS instruction's state, its only effect on a
+	// non-$Dxxx address is a counter increment, and that counter is reset
+	// three lines below. The window never serves a $Dxxx address.
+	const u8 *ip = m_FastBus
+	    ? m_FastBus->readWindow( ( (u32)m_PBR << 16 ) | m_PC, 4 ) : nullptr;
+	u8 opcode;
+	if ( ip )
+	{
+		m_FastBus->noteWindowRead();
+		m_PC = (u16)( m_PC + 1 );
+		opcode = *ip++;
+	}
+	else
+		opcode = f8E();
 
 	// Non-indexed absolute forms have no hidden internal cycle before their
 	// data access: the interpreter's fetch/read/write order is the literal
@@ -580,24 +618,43 @@ u32 CW65C816::stepInner()
 	// the generic switch WITHOUT re-fetching -- I/O fetches read once.
 	//
 	// E-mode invariants relied on: S in page 1, m=x forced, XH/YH=0.
-	if ( m_E )
+	// K525: THE SAME FAST PATH IN NATIVE MODE WITH 8-BIT A AND 8-BIT INDEX.
+	// Metal Dust's frame loop is native 8/8 code (LDA long,X / STA abs,X /
+	// TAY / LDA abs,Y / STA $DBxx,X / DEX / BPL, 780 times a frame) and got
+	// nothing from the emulation-mode cases. With m=x=1 every body below is
+	// the same operation at the same cycle count, with four exceptions that
+	// are handled where they occur: a taken branch pays no page-cross cycle,
+	// the (dp),Y pointer does not wrap in page, and JSR/RTS use the 16-bit
+	// stack and are left to the generic path. m_CycKey bit 0 = m8, bit 1 =
+	// x8; emulation mode always has both. XH/YH are zero whenever x=1.
+#ifdef SCPU_HOST_BUILD
+	if ( ( m_CycKey & 3 ) == 3 && !s_NoFastPath )
+#else
+	if ( ( m_CycKey & 3 ) == 3 )
+#endif
 	{
+#ifdef SCPU_HOST_BUILD
+		// The generic path counts native instructions after this block; a fast
+		// native instruction returns before it. Counted here and taken back on
+		// a miss, so the host counter means what it always meant.
+		if ( !m_E ) m_NativeInstructions++;
+#endif
 		switch ( opcode )
 		{
 		case 0xA9:	// LDA #
 		{
-			const u8 n = f8E(); setA( n ); znE( n );
+			const u8 n = f8W( ip ); setA( n ); znE( n );
 			return emuDoneE( 2 );
 		}
 		case 0xA5:	// LDA dp
 		{
-			const u32 a = (u32)( (u16)( f8E() + m_D ) );
+			const u32 a = (u32)( (u16)( f8W( ip ) + m_D ) );
 			const u8 n = rd8E( a ); setA( n ); znE( n );
 			return emuDoneE( 3 + ( ( m_D & 0xFF ) != 0 ) );
 		}
 		case 0xAD:	// LDA abs
 		{
-			const u8 lo = f8E(); const u8 hi = f8E();
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip );
 			const u8 n = rd8E( ( (u32)m_DBR << 16 ) | lo | ( (u16)hi << 8 ) );
 			setA( n ); znE( n );
 			return emuDoneE( 4 );
@@ -605,7 +662,7 @@ u32 CW65C816::stepInner()
 		case 0xBD:	// LDA abs,X   -- mirrors eaAbsoluteIndexed
 		case 0xB9:	// LDA abs,Y
 		{
-			const u8 lo = f8E(); const u8 hi = f8E();
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip );
 			const u16 base = (u16)( lo | ( (u16)hi << 8 ) );
 			const u16 idx = ( opcode == 0xBD ) ? m_X : m_Y;
 			const bool crossed = ( ( base ^ (u16)( base + idx ) ) & 0xFF00 ) != 0;
@@ -615,44 +672,44 @@ u32 CW65C816::stepInner()
 		}
 		case 0xA2:	// LDX #
 		{
-			m_X = f8E(); znE( (u8)m_X );
+			m_X = f8W( ip ); znE( (u8)m_X );
 			return emuDoneE( 2 );
 		}
 		case 0xA0:	// LDY #
 		{
-			m_Y = f8E(); znE( (u8)m_Y );
+			m_Y = f8W( ip ); znE( (u8)m_Y );
 			return emuDoneE( 2 );
 		}
 		case 0x85:	// STA dp
 		{
-			const u32 a = (u32)( (u16)( f8E() + m_D ) );
+			const u32 a = (u32)( (u16)( f8W( ip ) + m_D ) );
 			wr8E( a, getA() );
 			return emuDoneE( 3 + ( ( m_D & 0xFF ) != 0 ) );
 		}
 		case 0x8D:	// STA abs
 		{
-			const u8 lo = f8E(); const u8 hi = f8E();
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip );
 			wr8E( ( (u32)m_DBR << 16 ) | lo | ( (u16)hi << 8 ), getA() );
 			return emuDoneE( 4 );
 		}
 		case 0x49:	// EOR #
 		{
-			const u8 n = (u8)( getA() ^ f8E() ); setA( n ); znE( n );
+			const u8 n = (u8)( getA() ^ f8W( ip ) ); setA( n ); znE( n );
 			return emuDoneE( 2 );
 		}
 		case 0x29:	// AND #
 		{
-			const u8 n = (u8)( getA() & f8E() ); setA( n ); znE( n );
+			const u8 n = (u8)( getA() & f8W( ip ) ); setA( n ); znE( n );
 			return emuDoneE( 2 );
 		}
 		case 0x09:	// ORA #
 		{
-			const u8 n = (u8)( getA() | f8E() ); setA( n ); znE( n );
+			const u8 n = (u8)( getA() | f8W( ip ) ); setA( n ); znE( n );
 			return emuDoneE( 2 );
 		}
 		case 0xC9:	// CMP #  -- mirrors opCMP(getAcc(), imm, true)
 		{
-			const u8 n = f8E(); const u8 a = getA();
+			const u8 n = f8W( ip ); const u8 a = getA();
 			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( a >= n ? W65_C : 0 ) );
 			znE( (u8)( a - n ) );
 			return emuDoneE( 2 );
@@ -664,23 +721,25 @@ u32 CW65C816::stepInner()
 		case 0x10: case 0x30: case 0x90: case 0xB0: case 0xD0: case 0xF0:
 		{
 			static const u8 flagSel[ 4 ] = { W65_N, W65_V, W65_C, W65_Z };
-			const s8 disp = (s8)f8E();
+			const s8 disp = (s8)f8W( ip );
 			const u16 target = (u16)( m_PC + disp );
 			const bool crossed = ( ( m_PC ^ target ) & 0xFF00 ) != 0;
 			const bool cond = ( ( m_P & flagSel[ opcode >> 6 ] ) != 0 )
 			               == ( ( opcode & 0x20 ) != 0 );
 			if ( cond ) m_PC = target;
-			return emuDoneE( 2 + ( cond ? 1 + crossed : 0 ) );
+			// The page-cross cycle exists in emulation mode only.
+			return emuDoneE( 2 + ( cond ? 1 + ( crossed && m_E ) : 0 ) );
 		}
 		case 0x4C:	// JMP abs
 		{
-			const u8 lo = f8E(); const u8 hi = f8E();
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip );
 			m_PC = (u16)( lo | ( (u16)hi << 8 ) );
 			return emuDoneE( 3 );
 		}
 		case 0x20:	// JSR abs -- "old" stack, PC-1 pushed high byte first
 		{
-			const u8 lo = f8E(); const u8 hi = f8E();
+			if ( !m_E ) break;		// native stack: generic path, nothing fetched yet
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip );
 			const u16 ret = (u16)( m_PC - 1 );
 			pushE8( (u8)( ret >> 8 ) );
 			pushE8( (u8)( ret & 0xFF ) );
@@ -689,14 +748,97 @@ u32 CW65C816::stepInner()
 		}
 		case 0x60:	// RTS -- low byte pulled first
 		{
+			if ( !m_E ) break;
 			const u8 lo = pullE8(); const u8 hi = pullE8();
 			m_PC = (u16)( ( lo | ( (u16)hi << 8 ) ) + 1 );
 			return emuDoneE( 6 );
+		}
+		// K521: more of BASIC/KERNAL's statically hottest forms. Same rules as
+		// above: fetch before access, cycles from the reference table, and
+		// the differential suite single-steps each against the 6502 core.
+		case 0xA6:	// LDX dp
+		{
+			const u32 a = (u32)( (u16)( f8W( ip ) + m_D ) );
+			m_X = rd8E( a ); znE( (u8)m_X );
+			return emuDoneE( 3 + ( ( m_D & 0xFF ) != 0 ) );
+		}
+		case 0xA4:	// LDY dp
+		{
+			const u32 a = (u32)( (u16)( f8W( ip ) + m_D ) );
+			m_Y = rd8E( a ); znE( (u8)m_Y );
+			return emuDoneE( 3 + ( ( m_D & 0xFF ) != 0 ) );
+		}
+		case 0x86:	// STX dp
+		{
+			const u32 a = (u32)( (u16)( f8W( ip ) + m_D ) );
+			wr8E( a, (u8)m_X );
+			return emuDoneE( 3 + ( ( m_D & 0xFF ) != 0 ) );
+		}
+		case 0x84:	// STY dp
+		{
+			const u32 a = (u32)( (u16)( f8W( ip ) + m_D ) );
+			wr8E( a, (u8)m_Y );
+			return emuDoneE( 3 + ( ( m_D & 0xFF ) != 0 ) );
+		}
+		case 0xAA: m_X = getA(); znE( (u8)m_X ); return emuDoneE( 2 );	// TAX
+		case 0xA8: m_Y = getA(); znE( (u8)m_Y ); return emuDoneE( 2 );	// TAY
+		case 0x8A: setA( (u8)m_X ); znE( (u8)m_X ); return emuDoneE( 2 );	// TXA
+		case 0x98: setA( (u8)m_Y ); znE( (u8)m_Y ); return emuDoneE( 2 );	// TYA
+		case 0xB1:	// LDA (dp),Y
+		case 0x91:	// STA (dp),Y -- eaIndirectY + readDPPointer, E-mode wrap rule
+		{
+			const u32 ptr = (u32)( (u16)( f8W( ip ) + m_D ) );
+			const u8 plo = rd8E( ptr );
+			const u16 hiAddr = ( !m_E || ( m_D & 0xFF ) ) ? (u16)( ptr + 1 )
+			                 : (u16)( ( m_D & 0xFF00 ) | ( ( ptr + 1 ) & 0xFF ) );
+			const u16 target = (u16)( plo | ( (u16)rd8E( hiAddr ) << 8 ) );
+			const u16 y = (u8)m_Y;
+			const u32 ea = ( ( ( (u32)m_DBR << 16 ) | target ) + y ) & SCPU_ADDR_MASK;
+			const u32 dl = ( m_D & 0xFF ) != 0;
+			if ( opcode == 0x91 )
+			{
+				wr8E( ea, getA() );
+				return emuDoneE( 6 + dl );
+			}
+			const bool crossed = ( ( target ^ (u16)( target + y ) ) & 0xFF00 ) != 0;
+			const u8 n = rd8E( ea ); setA( n ); znE( n );
+			return emuDoneE( 5 + dl + crossed );
+		}
+		// K525: indexed stores and the long forms.
+		case 0x9D:	// STA abs,X
+		case 0x99:	// STA abs,Y   -- eaAbsoluteIndexed; a store always pays the index cycle
+		{
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip );
+			const u16 base = (u16)( lo | ( (u16)hi << 8 ) );
+			const u16 idx = ( opcode == 0x9D ) ? m_X : m_Y;
+			wr8E( ( ( ( (u32)m_DBR << 16 ) | base ) + idx ) & SCPU_ADDR_MASK, getA() );
+			return emuDoneE( 5 );
+		}
+		case 0xAF:	// LDA long
+		case 0xBF:	// LDA long,X  -- eaLong / eaLongIndexed: a 24-bit add
+		{
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip ); const u8 bk = f8W( ip );
+			const u32 base = (u32)lo | ( (u32)hi << 8 ) | ( (u32)bk << 16 );
+			const u32 ea = ( base + ( opcode == 0xBF ? m_X : 0u ) ) & SCPU_ADDR_MASK;
+			const u8 n = rd8E( ea ); setA( n ); znE( n );
+			return emuDoneE( 5 );
+		}
+		case 0x8F:	// STA long
+		case 0x9F:	// STA long,X
+		{
+			const u8 lo = f8W( ip ); const u8 hi = f8W( ip ); const u8 bk = f8W( ip );
+			const u32 base = (u32)lo | ( (u32)hi << 8 ) | ( (u32)bk << 16 );
+			const u32 ea = ( base + ( opcode == 0x9F ? m_X : 0u ) ) & SCPU_ADDR_MASK;
+			wr8E( ea, getA() );
+			return emuDoneE( 5 );
 		}
 		case 0x18: m_P = (u8)( m_P & ~W65_C ); return emuDoneE( 2 );	// CLC
 		case 0x38: m_P |= W65_C;               return emuDoneE( 2 );	// SEC
 		default: break;	// fall to the generic switch, opcode in hand
 		}
+#ifdef SCPU_HOST_BUILD
+		if ( !m_E ) m_NativeInstructions--;
+#endif
 	}
 
 	// Only the generic path consumes these scratch fields. Fast E-mode opcodes
@@ -714,7 +856,12 @@ u32 CW65C816::stepInner()
 	const bool x8Entry = ( cycKey & 2 ) != 0;
 	const bool eEntry  = ( cycKey & 4 ) != 0;
 
+	// K518: host builds only. The firmware has no reader (Source/ and Tools/
+	// print nothing from it; the one assertion is test_kernal_65816.cpp:152),
+	// and this was a load-add-store on every native instruction.
+	#ifdef SCPU_HOST_BUILD
 	if ( !m_E ) m_NativeInstructions++;
+	#endif
 
 	u32 ea = 0;
 	u16 v  = 0;

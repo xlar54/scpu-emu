@@ -59,6 +59,7 @@ public:
 	u32  step() override;
 	u64  run( u64 nCycles ) override;
 	void requestRunBreak() override { m_RunBreak = true; }
+	bool irqEnabled() const override { return ( m_P & 0x04 ) == 0; }
 	u64  cycles() const override { return m_Cycles; }
 	scpu_addr_t pc() const override { return m_PC; }
 	u16  stackPointer() const override { return (u16)( 0x0100 | m_S ); }

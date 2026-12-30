@@ -56,6 +56,12 @@ public:
 	// hardware events change timing without interrupting an instruction.
 	virtual void requestRunBreak() = 0;
 
+	// True when the core would take an asserted /IRQ at its next instruction
+	// boundary (the I flag is clear). K510: the mirror drain asks this so it can
+	// yield to a pending interrupt instead of adding a burst's worth of latency
+	// to a raster handler. The default is the conservative answer.
+	virtual bool irqEnabled() const { return true; }
+
 	// Total cycles executed since reset.
 	virtual u64 cycles() const = 0;
 

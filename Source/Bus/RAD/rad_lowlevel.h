@@ -43,10 +43,19 @@ void radDirectWrite( u16 addr, u8 value, bool forceRAM = false );
 
 // Align to the start of a fresh C64 cycle: wait out the CPU half-cycle, then
 // the VIC half-cycle, then re-anchor the ARM cycle counter.
+// K515: the resync is the freshest BA reference a write can have. The VIC
+// changes BA only in its own half, so the level seen after the CPU half-wait
+// is the whole previous cycle's; if it was high, BA cannot fall before the
+// falling edge the counter is re-anchored at, and that edge is stamped as
+// the last-high time for the write grace window (HANDLE_BUS_AVAILABLE). A
+// write issued in cycle 12 of a badline resyncs through cycle 11 and stamps
+// 12.0; its own BA check at 12.24 then finds the fall 0.24 cycles old.
 #define BUS_RESYNC {			\
 	WAIT_FOR_CPU_HALFCYCLE		\
+	const bool baHighPrev__ = ( g2 & bBA ) != 0;	\
 	WAIT_FOR_VIC_HALFCYCLE		\
-	RESTART_CYCLE_COUNTER }
+	RESTART_CYCLE_COUNTER		\
+	if ( baHighPrev__ ) radBALastHighHost = armCycleCounter; }
 
 // Bounded half-cycle waits, for use before we know a machine is actually there.
 // The plain WAIT_FOR_*_HALFCYCLE macros spin on PHI2 forever, which is correct

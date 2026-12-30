@@ -111,6 +111,7 @@ void CC64Memory::notePollHold()
 		const bool wasInactive = ( m_IECPollHoldCycles == 0
 		                        && m_IECHoldCycles == 0 );
 		m_IECPollHoldCycles = 1000;
+		m_FineTicks = 1;		// K521
 		m_IECPollArms++;
 		// At an explicitly selected 1MHz the SPEED effect is redundant, but
 		// the sustained-poll evidence is not: a loader can be in a tight
@@ -205,7 +206,10 @@ void CC64Memory::cia2TimerWrite( u16 a, u8 v )
 		if ( v & 0x20 )
 			m_CIA2TADeadline = 0;
 		else if ( ( v & 0x01 ) && ( !( m_CIA2TACR & 0x01 ) || ( v & 0x10 ) ) )
+		{
 			m_CIA2ArmPending |= 0x01;		// anchored in cia2FinishArm()
+			m_FineTicks = 1;		// K521
+		}
 		else if ( !( v & 0x01 ) )
 			m_CIA2TADeadline = 0;
 		m_CIA2TACR = v;
@@ -217,7 +221,10 @@ void CC64Memory::cia2TimerWrite( u16 a, u8 v )
 		if ( v & 0x60 )
 			m_CIA2TBDeadline = 0;
 		else if ( ( v & 0x01 ) && ( !( m_CIA2TBCR & 0x01 ) || ( v & 0x10 ) ) )
+		{
 			m_CIA2ArmPending |= 0x02;		// anchored in cia2FinishArm()
+			m_FineTicks = 1;		// K521
+		}
 		else if ( !( v & 0x01 ) )
 			m_CIA2TBDeadline = 0;
 		m_CIA2TBCR = v;
@@ -254,6 +261,7 @@ void CC64Memory::cia2RecomputeNMIState()
 	m_CIA2NMIOwned = m_NMIRetimeEnable
 	              && ( m_CIA2ICRMask & 0x03 ) != 0
 	              && ( m_CIA2ICRMask & 0x1C ) == 0;
+	syncFineTicks();		// K521: m_CIA2NMIDeadline / m_CIA2ArmPending changed
 }
 
 void CC64Memory::cia2FinishArm()
@@ -496,6 +504,27 @@ void CC64Memory::reset()
 	m_ICtlFollowEmu = 0;
 	m_IRQSampleEmu = 0;
 	m_IRQResampleDue = false;
+	m_IRQEvHead = 0;
+	m_IRQLastSampleHost = 0;
+	m_IRQLastEdgeHost = 0;
+	for ( u32 i = 0; i < 8; i++ ) m_IRQLatHist[ i ] = 0;
+	m_IRQAssertGapHost = 0;
+	m_IRQAssertCompare = 0xFFFF;
+	m_PinIRQPrev = false;
+	m_IRQEdgeHunt = false; m_InRasterHandler = false;	// K520
+	m_FineTicks = 1;	// K521
+	m_BeamRefHost = 0; m_BeamRefLine = 0;	// K524
+	m_BackBase[ 0 ] = m_BackBase[ 1 ] = 0xFFFFFFFF;
+	m_D018SplitHold = m_BankSplitHold = 0;
+	m_D018ChangesThisFrame = m_BankChangesThisFrame = 0;
+	m_BackFromBank = false;
+	m_IRQHuntFrom = 0; m_IRQHuntUntil = 0; m_IRQTakeHost = 0; m_IRQHuntsArmed = 0;
+	m_SynthIRQ = false;
+	m_CompareArmedSinceTake = false;
+	m_IRQEvFrozenValid = false;
+	m_IRQEvFrozenHead = 0;
+	m_GuestStopLastHost = 0;
+	m_GuestStopLastCauses = 0;
 	m_ICtlFreezeDue = 0;
 	m_ICtlAckHeldPending = 0;
 	m_D011RST8LastHost = 0;
@@ -900,8 +929,58 @@ void CC64Memory::noteIntCtlLate( u64 host )
 	m_ICtlAckHeldPending |= 2;
 }
 
+bool scpuIRQRingDetail = false;
+
+// K520: predict the next raster edge from the newest one. Called at the
+// handler's compare write. The edge clock must be trustworthy (sampled within
+// four cycles) and the new compare 1..31 lines past the edge's line; the
+// fractional period keeps the prediction inside a cycle over that span.
+void CC64Memory::armEdgeHunt( u64 host )
+{
+	m_IRQHuntUntil = 0;
+	m_IRQEdgeHunt = false;
+	if ( !m_C64 || !turboRasterChain() ) return;
+	u32 sinceEdge = 0, edgeLine = 0;
+	if ( !irqEdgeClock( host, sinceEdge, edgeLine ) ) return;
+	const u32 lines   = (u32)c64RasterLines( m_C64->signals().video );
+	const u32 perLine = (u32)c64CyclesPerLine( m_C64->signals().video );
+	if ( m_RasterCompare >= lines || edgeLine >= lines ) return;
+	const u32 ahead = ( (u32)m_RasterCompare + lines - edgeLine ) % lines;
+	if ( ahead < 1 || ahead >= 32 ) return;
+	const u64 perC64 = m_HostPerEmuQ16Slow >> 16;
+	const u64 predicted = m_IRQAssertHost
+	    + ( ( (u64)ahead * perLine * m_HostPerEmuQ16Slow ) >> 16 );
+	if ( predicted + 4 * perC64 <= host ) return;		// already past
+	m_IRQHuntFrom  = predicted - 6 * perC64;
+	m_IRQHuntUntil = predicted + 4 * perC64;
+	m_IRQHuntsArmed++;
+}
+
 void CC64Memory::appendIntCtlWrite( u8 reg, u8 value, u8 prev )
 {
+	// K520: in turbo a compare write is on the raster handler's critical
+	// path -- the next VIC write is one or two instructions away, and the
+	// ring entry below (two host-clock reads, two core probes, two 64-bit
+	// divides) was enough to push that write a whole C64 cycle later. Keep
+	// only what the machinery needs: the K517 armed flag and the edge hunt.
+	// IRQ_RING_DETAIL 1 restores the full entry. 1 MHz is untouched.
+	if ( m_PacingCheckCycles > 1 && !scpuIRQRingDetail
+	     && ( reg == 0x12 || reg == 0x11 ) )
+	{
+		if ( reg == 0x12 || ( ( value ^ prev ) & 0x80 ) )
+		{
+			m_CompareArmedSinceTake = true;
+			armEdgeHunt( m_C64 ? m_C64->hostCycles() : m_EmuCycles );
+		}
+		return;
+	}
+	if ( scpuIRQRingDetail || m_PacingCheckCycles <= 1 )
+	{
+		if ( reg == 0x12 )      noteIRQEvent( 2, value, 0 );
+		else if ( reg == 0x19 ) noteIRQEvent( 3, value, 0 );
+		else if ( reg == 0x1A ) noteIRQEvent( 4, value, 0 );
+		else if ( reg == 0x11 ) noteIRQEvent( 5, value, 0 );
+	}
 	const u64 host = m_C64 ? m_C64->hostCycles() : m_EmuCycles;
 	// The PREVIOUS entry's follow-up sample, resolved before this entry is
 	// written so that the two can never be confused in the ring.
@@ -946,6 +1025,7 @@ void CC64Memory::appendIntCtlWrite( u8 reg, u8 value, u8 prev )
 	if ( reg == 0x19 )
 	{
 		m_D019Writes++;
+		m_InRasterHandler = false;		// K520
 		// THE ONE NEW PHYSICAL OBSERVATION IN THIS INSTRUMENT, and it is a GPIO
 		// PIN LEVEL -- one GPLEV0 read, about four times a frame -- not a bus
 		// cycle and not a register read. $FF to $D019 clears EVERY VIC latch,
@@ -971,7 +1051,84 @@ void CC64Memory::appendIntCtlWrite( u8 reg, u8 value, u8 prev )
 				m_D019AckHeldIRQ++;
 				m_ICtlAckHeldPending |= 1;
 			}
+			// K517 RASTER LATCH REPAIR; the rule is at m_SynthIRQ in the header.
+			// The line is released, the guest acknowledged the raster bit, the
+			// VIC raster interrupt is enabled, the compare was armed by THIS
+			// handler, and the edge clock puts the ack on or past the compare
+			// line: the VIC matched that compare at its cycle 0 and this ack has
+			// just cleared it. The estimate is biased two cycles forward, which
+			// prefers a repair in the ambiguous cycle; a repair the hardware did
+			// not need merges with the real level into ONE taken interrupt,
+			// because the handler's own ack clears the real latch and the take
+			// clears the synthetic one. Turbo only (m_PacingCheckCycles > 1):
+			// Mario's 1 MHz path is not touched.
+			else if ( ( value & 0x01 ) && m_CompareArmedSinceTake
+			          && ( m_VICRegShadow[ 0x1A ] & 0x01 )
+			          && m_PacingCheckCycles > 1 )
+			{
+				const u32 lines   = (u32)c64RasterLines( m_C64->signals().video );
+				const u32 perLine = (u32)c64CyclesPerLine( m_C64->signals().video );
+				u32 sinceEdge = 0, edgeLine = 0, gap = 0;
+				// K519: the edge sample may be late by up to its gap (the true
+				// edge is EARLIER than the stamp, so the ack is LATER relative
+				// to it). The K518 loss ring showed the one that got away: a
+				// 6-cycle flush stop made an 11-cycle gap, the clock refused it
+				// at 4, and the lost interrupt was never examined. Accept gaps
+				// to a line and treat the gap as the uncertainty band.
+				if ( m_RasterCompare < lines
+				     && irqEdgeClock( host, sinceEdge, edgeLine, 64, &gap )
+				     && edgeLine < lines )
+				{
+					const u32 ahead = ( (u32)m_RasterCompare + lines - edgeLine ) % lines;
+					if ( ahead >= 1 && ahead < 8 )
+					{
+						m_IRQRepairCandidates++;
+						const u32 due = ahead * perLine;
+						if ( sinceEdge + 2 >= due )
+						{
+							// Certain: even the latest possible edge puts the ack
+							// on or past the compare line.
+							m_SynthIRQ = true;
+							m_IRQRepairs++;
+							noteIRQEvent( 7, (u8)m_RasterCompare, 0 );
+						}
+						else if ( sinceEdge + 2 + gap < due )
+						{
+							// Certain the other way: even the earliest possible
+							// edge leaves the ack short of the line. D<cycles>.
+							const u32 shortBy = due - ( sinceEdge + 2 + gap );
+							noteIRQEvent( 10, shortBy > 255 ? 255 : (u8)shortBy, 0 );
+						}
+						else
+						{
+							// Uncertain by the gap: ask the VIC. One coherent
+							// raster read (about 7 cycles), paid only here, where
+							// the handler is already a line late. The beam on or
+							// past the compare line with the pin released means
+							// the latch was set and this ack cleared it.
+							const u16 r = m_C64->rasterLine();
+							const bool past = r != 0xFFFF && r < lines
+							  && ( ( (u32)r + lines - edgeLine ) % lines ) >= ahead;
+							m_IRQRepairConfirmed++;
+							if ( past )
+							{
+								m_SynthIRQ = true;
+								m_IRQRepairs++;
+								noteIRQEvent( 11, (u8)r, 0 );
+							}
+							else
+								noteIRQEvent( 10, 0xFE, 0 );
+						}
+					}
+				}
+			}
 		}
+		m_CompareArmedSinceTake = false;
+	}
+	else if ( reg == 0x12 || ( reg == 0x11 && ( ( value ^ prev ) & 0x80 ) ) )
+	{
+		m_CompareArmedSinceTake = true;		// K517
+		armEdgeHunt( host );				// K520 (detail mode; no-op at 1 MHz)
 	}
 	e.flags = (u8)flags;
 	// AFTER AN ACKNOWLEDGEMENT, RE-READ THE PIN BEFORE DECIDING ANYTHING.
@@ -1005,6 +1162,7 @@ void CC64Memory::appendIntCtlWrite( u8 reg, u8 value, u8 prev )
 	if ( ( reg == 0x19 && ( value & 0x0F ) ) || reg == 0x1A )
 	{
 		m_IRQResampleDue = true;
+		m_FineTicks = 1;		// K521
 		m_IntCredit = 0xFFFFF;
 	}
 	m_ICtlFollowDue = (u16)( ( m_ICtlHead & ( SCPU_ICTL_RING - 1 ) ) + 1 );
@@ -1047,6 +1205,103 @@ void CC64Memory::noteProgressSuspects( u32 suspects )
 	freezeIntCtlRing( 2 );
 }
 
+void CC64Memory::noteIRQEvent( u8 kind, u8 value, u32 gapHost )
+{
+	const u64 host = m_C64 ? m_C64->hostCycles() : m_EmuCycles;
+	const u64 probe = m_CPUProbe ? m_CPUProbe( m_CPUProbeCtx ) : 0;
+	IRQEvent &e = m_IRQEv[ m_IRQEvHead++ % SCPU_IRQEV_RING ];
+	e.host = host;
+	e.core = (u32)( probe >> 32 );
+	e.gap = gapHost;
+	e.stopHost = m_GuestStopLastHost;
+	e.stopCauses = (u8)m_GuestStopLastCauses;
+	e.kind = kind;
+	e.value = value;
+	e.pad = 0;
+	if ( kind == 0 )
+		m_IRQLastEdgeHost = host;
+	else if ( kind == 1 && m_IRQLastEdgeHost && host >= m_IRQLastEdgeHost )
+	{
+		const u32 perC64 = irqEvPerC64();
+		const u64 c = perC64 ? ( host - m_IRQLastEdgeHost ) / perC64 : 0;
+		u32 b = 0;
+		u64 lim = 8;
+		while ( b < 7 && c >= lim ) { b++; lim <<= 1; }
+		m_IRQLatHist[ b ]++;
+		m_IRQLastEdgeHost = 0;
+	}
+}
+
+// K518: a late raster edge is a lost interrupt. Called from the edge sample
+// with the previous edge's stamp and compare still in place. Only a chain
+// (the previous edge's compare 1..7 lines behind the compare now armed, VIC
+// raster interrupt enabled) can be judged: a compare further away is the
+// frame wrap or a slow program, and nothing is known about its timing.
+void CC64Memory::noteIRQEdgeForChain( u64 edgeHost )
+{
+	if ( !m_C64 || m_IRQAssertCompare == 0xFFFF || !m_IRQAssertHost
+	     || !( m_VICRegShadow[ 0x1A ] & 0x01 ) || edgeHost <= m_IRQAssertHost )
+		return;
+	const u32 lines   = (u32)c64RasterLines( m_C64->signals().video );
+	const u32 perLine = (u32)c64CyclesPerLine( m_C64->signals().video );
+	const u64 perC64  = m_HostPerEmuQ16Slow >> 16;
+	const u32 nowCompare = (u32)m_VICRegShadow[ 0x12 ]
+	                     | ( ( m_VICRegShadow[ 0x11 ] & 0x80 ) ? 0x100u : 0u );
+	if ( !perC64 || nowCompare >= lines || m_IRQAssertCompare >= lines )
+		return;
+	const u32 ahead = ( nowCompare + lines - m_IRQAssertCompare ) % lines;
+	if ( ahead < 1 || ahead >= 8 )
+		return;
+	if ( edgeHost - m_IRQAssertHost <= (u64)( ahead + 2 ) * perLine * perC64 )
+		return;
+	m_IRQChainLosses++;
+	noteIRQEvent( 8, (u8)nowCompare, 0 );
+	freezeIRQEventRing();
+}
+
+void CC64Memory::freezeIRQEventRing()
+{
+	if ( m_IRQEvFrozenValid )
+		return;
+	for ( u32 i = 0; i < SCPU_IRQEV_RING; i++ )
+		m_IRQEvFrozen[ i ] = m_IRQEv[ i ];
+	m_IRQEvFrozenHead = m_IRQEvHead;
+	m_IRQEvFrozenValid = true;
+}
+
+// K523 (CODEX review, CHT 2026-12-30 01:43): THE REAL SIDE EFFECTS OF AN IRQ
+// TAKE, on an unconditional path from the core. They lived in
+// interruptContext(), which the core calls only while its diagnostic ring is
+// live and calls for an NMI as well: a frozen ring left a repaired level
+// asserted for ever (an interrupt storm after the RTI), and an NMI consumed
+// a repaired IRQ before it was serviced. Only a real IRQ take may do this.
+void CC64Memory::noteIRQTaken()
+{
+	noteIRQEvent( 1, 0, 0 );
+	// K517: the interrupt is taken, so a repaired level has done its work and
+	// the compare the handler is about to write is a fresh one. The next pin
+	// sample is forced so the cached level drops to the pin's as soon as the
+	// handler runs its first instruction.
+	if ( m_SynthIRQ )
+	{
+		m_SynthIRQ = false;
+		m_IntCredit = 0xFFFFF;
+	}
+	m_CompareArmedSinceTake = false;
+	// K520: the handler window opens; the hunt that found this edge is over.
+	m_IRQTakeHost = m_C64 ? m_C64->hostCycles() : m_EmuCycles;
+	// K524: only for an edge the beam clock attributed to the raster compare,
+	// and only when this take follows that edge closely. A CIA timer's
+	// handler never writes $D019 and must not hold the mirror off.
+	m_InRasterHandler = turboRasterChain() && m_IRQAssertCompare != 0xFFFF
+	    && m_IRQTakeHost >= m_IRQAssertHost
+	    && m_IRQTakeHost - m_IRQAssertHost < 64 * ( m_HostPerEmuQ16Slow >> 16 );
+	m_IRQEdgeHunt = false;
+	m_IRQHuntUntil = 0;
+}
+
+// A read-only diagnostic snapshot: callable or skippable with the trace
+// frozen, for an IRQ or an NMI, with no effect on delivery.
 u64 CC64Memory::interruptContext()
 {
 	const u64 host = m_C64 ? m_C64->hostCycles() : m_EmuCycles;
@@ -1165,6 +1420,7 @@ void CC64Memory::noteIECActivity()
 	// m_IECHoldCycles timer remains responsible for automatic 1MHz pacing; it
 	// is deliberately not evidence that the bus is still active.
 	m_IECActivityCycles = 2000;		// 2ms at the serial path's 1MHz rate
+	m_FineTicks = 1;		// K521
 	if ( wasQuiet && m_TimingHook )
 		m_TimingHook( m_TimingHookCtx );
 
@@ -1178,6 +1434,7 @@ void CC64Memory::noteIECActivity()
 		if ( wasInactive )
 			m_IECThrottleEvents++;
 		m_IECHoldCycles = 100000;
+		m_FineTicks = 1;		// K521
 		if ( wasInactive )
 		{
 			cia2OnRateChange();		// hold arming changes the effective speed
@@ -1471,6 +1728,20 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 				v = m_C64 ? m_C64->read( a ) : 0xFF;
 			if ( a >= 0xD000 && a < 0xD400 && vicReadRegister == 0x12 )
 				noteVSPRasterAnchor( v );
+			// K525: A READ OF $DC0D ACKNOWLEDGES CIA1 AND CAN RELEASE /IRQ, so
+			// the next interrupt decision needs a pin sample taken after it --
+			// the rule $D019 writes have had since K487, which the CIA never
+			// got. The core carries the level sampled at the batch start for up
+			// to eight instructions; a timer handler that reads $DC0D and RTIs
+			// inside one batch was re-entered at once on that stale level.
+			// Metal Dust's digi player takes ~190 timer interrupts a frame.
+			// Turbo only: at 1 MHz every instruction already samples.
+			if ( m_PacingCheckCycles > 1 && ( a & 0xFF0F ) == 0xDC0D )
+			{
+				m_IRQResampleDue = true;
+				m_FineTicks = 1;
+				m_IntCredit = 0xFFFFF;
+			}
 			// $D011 is two different registers on read: bit 7 is the live
 			// raster counter's ninth bit, while bits 6..0 are the writable VIC
 			// control latch. Only the live bit needs the physical bus. Returning
@@ -1758,6 +2029,11 @@ void CC64Memory::write8( scpu_addr_t addr, u8 value )
 				updateSpritePtrBase();		// VIC bank lives in bits 0-1
 				updateHotShapeBlocks();
 				logVICBank();
+				if ( vicBankWasKnown )
+				{
+					m_BankFlips++;
+					noteBankFlip( vicBankBefore );		// K524
+				}
 			}
 			if ( cia2IECChanged )
 				noteIECWriteArm( cia2DriveKnown, cia2DriveBefore, cia2DriveAfter );
@@ -1765,14 +2041,28 @@ void CC64Memory::write8( scpu_addr_t addr, u8 value )
 		else if ( vicWrite && vicReg == 0x18 )
 		{
 			const u8 oldD018 = m_LastD018;
+			const u32 flipPrevScreen = activeScreenBase();		// K522
+			u32 flipPrevGfxLen = 0;
+			const u32 flipPrevGfx = activeGraphicsBase( flipPrevGfxLen );
 			m_LastD018 = value;
 			// Bit 0 is unused by the VIC memory selectors. Preserve it in the
 			// physical write below, but avoid rebuilding an unchanged map.
 			if ( ( oldD018 ^ value ) & 0xFE )
 			{
+				// K509: a double-buffered program flips here; whatever the
+				// mirror still owes at this moment is what the picture shows
+				// stale until the border drain catches up.
+				m_D018Flips++;
+				if ( m_Mirror )
+				{
+					const u32 owed = m_Mirror->pendingBytes();
+					m_D018FlipPendingSum += owed;
+					if ( owed > m_D018FlipPendingMax ) m_D018FlipPendingMax = owed;
+				}
 				recomputeVICPhysicalMap();
 				updateSpritePtrBase();
 				updateHotShapeBlocks();
+				noteD018Flip( flipPrevScreen, flipPrevGfx, flipPrevGfxLen );
 			}
 		}
 		else if ( a == 0xDD02 )
@@ -2053,9 +2343,20 @@ void CC64Memory::write8( scpu_addr_t addr, u8 value )
 					                       ? (u64)( launch - (s64)entry ) : 0;
 				}
 			}
+			// K517 instrument: B<reg> immediately before the physical write of
+			// the registers a raster handler touches, so the ring separates
+			// interpreter time (T->B) from each write's cost (B->W, B->A).
+			if ( scpuIRQRingDetail && vicWrite
+			     && ( vicReg == 0x11 || vicReg == 0x12
+			          || vicReg == 0x19 || vicReg == 0x21 ) )
+				noteIRQEvent( 6, (u8)a, 0 );
 			if ( placedInWindow ) m_C64->setWriteTurnaroundMinimal( true );
 			m_C64->write( a, physicalValue );
 			if ( placedInWindow ) m_C64->setWriteTurnaroundMinimal( false );
+			// K518 instrument: the $D021 write's return, so B21->P21 is the
+			// physical write alone and P21->B12 the software between writes.
+			if ( scpuIRQRingDetail && vicWrite && vicReg == 0x21 )
+				noteIRQEvent( 9, value, 0 );
 			if ( vicWrite && ( vicReg == 0x11 || vicReg == 0x16
 			                   || vicReg == 0x18 ) )
 				appendVSPTiming( (u16)( 0xD000 | vicReg ), value,
@@ -2100,6 +2401,7 @@ bool CC64Memory::nmiAsserted()
 void CC64Memory::setPacing( u64 hostCyclesPerSecond, u32 emulatedHz )
 {
 	m_SelectedEmulatedHz = emulatedHz;
+	m_FineTicks = 1;		// K521: re-derived at the next tick
 	m_PacingCheckCycles = emulatedHz / 1000000u;
 	if ( m_PacingCheckCycles < 1 ) m_PacingCheckCycles = 1;
 

@@ -8645,6 +8645,11 @@ void CRADBus::sampleInterrupts( bool &irq, bool &nmi )
 	u32 g2 = read32( ARM_GPIO_GPLEV0 );
 	irq = CPU_IRQ_LOW ? true : false;
 	nmi = CPU_NMI_LOW ? true : false;
+	// K514: the same word carries BA, and this sample runs once per emulated
+	// microsecond, which makes it the write grace window's usual reference
+	// when a handler's first bus access comes after a long shadow-only
+	// stretch (an IRQ entry). One MRS when BA is high, nothing when low.
+	if ( g2 & bBA ) RAD_STAMP_BA_HIGH
 }
 
 u64 CRADBus::hostCycles()

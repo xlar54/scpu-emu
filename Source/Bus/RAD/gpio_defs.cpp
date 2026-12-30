@@ -60,6 +60,21 @@ volatile u32 radPHIWaitTimeouts = 0;
 volatile u32 radBASpinsLastRead = 0;
 volatile u32 radBASpinsLastWrite = 0;
 
+// THE WRITE GRACE WINDOW (K514). See HANDLE_BUS_AVAILABLE in lowlevel_dma.h.
+// radBALastHighHost is the PMCCNTR value of the most recent GPIO sample that
+// read BA high, stamped by every sample the firmware already takes (the
+// per-microsecond interrupt sample, both bus primitives' BA checks and the
+// spin exits). radBAWriteGraceTicks is the threshold: a CPU write that finds
+// BA low proceeds without waiting when BA was seen high less than this long
+// ago, because the 6510 completes up to three write cycles after BA falls
+// (AEC stays high through cycle 14 of a badline, and for the three cycles
+// ahead of a sprite's s-accesses). 0 disables the window: every write waits,
+// which was the behaviour through K513. Set from BA_WRITE_GRACE in boot.cpp.
+volatile u64 radBALastHighHost = 0;
+volatile u32 radBAWriteGraceTicks = 0;
+volatile u32 radBAGraceWrites = 0;	// writes let through inside the window
+volatile u32 radBAGraceDenied = 0;	// writes that found BA low outside it
+
 void INP_GPIO( int pin )
 {
 	unsigned nSelReg = ARM_GPIO_GPFSEL0 + ( pin / 10 ) * 4;

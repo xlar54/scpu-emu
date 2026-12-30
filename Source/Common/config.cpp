@@ -128,6 +128,12 @@ int cfgVSPD011ShadowRead = 0;
 int cfgVSPWriteLead = SCPU_CFG_VSP_WRITE_LEAD_DEFAULT;
 int cfgVSPPlacementK501 = 1;
 int cfgVSPTraceWindowOnly = 0;
+int cfgMirrorDisplayChunk = 64;
+int cfgMirrorIRQYield = 1;
+int cfgMirrorActiveAhead = 1;
+int cfgBAWriteGrace = 1;
+int cfgIRQRingDetail = 0;
+int cfgMirrorBackPriority = 1;
 
 char cfg[ 65536 ];
 
@@ -175,6 +181,12 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	cfgVSPWriteLead = SCPU_CFG_VSP_WRITE_LEAD_DEFAULT;
 	cfgVSPPlacementK501 = 1;
 	cfgVSPTraceWindowOnly = 0;
+	cfgMirrorDisplayChunk = 64;
+	cfgMirrorIRQYield = 1;
+	cfgMirrorActiveAhead = 1;
+	cfgBAWriteGrace = 1;
+	cfgIRQRingDetail = 0;
+	cfgMirrorBackPriority = 1;
 
 	// Leave a byte spare so cfg is always NUL-terminated for the line scanner.
 	if ( !readFile( logger, DRIVE, FILENAME, (u8*)cfg, &cfgBytes, sizeof( cfg ) - 1 ) )
@@ -216,6 +228,10 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	bool vspWriteLeadSeen = false;
 	bool vspPlacementK501Seen = false;
 	bool vspTraceWindowOnlySeen = false;
+	bool mirrorChunkSeen = false, mirrorIRQYieldSeen = false, mirrorAheadSeen = false;
+	bool baWriteGraceSeen = false;
+	bool irqRingDetailSeen = false;
+	bool backPrioritySeen = false;
 
 	while ( *cfgPos != 0 )
 	{
@@ -269,6 +285,12 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 						if ( i == 54 ) vspWriteLeadSeen = true;
 						if ( i == 55 ) vspPlacementK501Seen = true;
 						if ( i == 56 ) vspTraceWindowOnlySeen = true;
+						if ( i == 57 ) mirrorChunkSeen = true;
+						if ( i == 58 ) mirrorIRQYieldSeen = true;
+						if ( i == 59 ) mirrorAheadSeen = true;
+						if ( i == 60 ) baWriteGraceSeen = true;
+						if ( i == 61 ) irqRingDetailSeen = true;
+						if ( i == 62 ) backPrioritySeen = true;
 						while ( *ptr == '\t' || *ptr == ' ' ) ptr++;
 					#ifdef DEBUG_OUT
 						logger->Write( "RaspiMenu", LogNotice, "  %s >%d< (%s)", timingNames[ i ], timingValues[ i ], ptr );
@@ -493,6 +515,23 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 		cfgVSPPlacementK501 = ( timingValues[ 55 ] == 0 ) ? 0 : 1;
 	if ( vspTraceWindowOnlySeen )
 		cfgVSPTraceWindowOnly = ( timingValues[ 56 ] == 1 ) ? 1 : 0;
+
+	// K510. The chunk is a byte count clamped to the physical burst (1..64);
+	// the two flags must be able to switch their feature off with an explicit 0.
+	if ( mirrorChunkSeen && timingValues[ 57 ] >= 1 )
+		cfgMirrorDisplayChunk = timingValues[ 57 ] > 64 ? 64 : timingValues[ 57 ];
+	if ( mirrorIRQYieldSeen )
+		cfgMirrorIRQYield = ( timingValues[ 58 ] != 0 ) ? 1 : 0;
+	if ( mirrorAheadSeen )
+		cfgMirrorActiveAhead = ( timingValues[ 59 ] != 0 ) ? 1 : 0;
+	// K514. Exact 0 switches the window off; anything else keeps the fix, the
+	// same direction as VSP_PLACEMENT_K501: a typo must not restore a stall.
+	if ( baWriteGraceSeen )
+		cfgBAWriteGrace = ( timingValues[ 60 ] == 0 ) ? 0 : 1;
+	if ( irqRingDetailSeen )
+		cfgIRQRingDetail = ( timingValues[ 61 ] == 1 ) ? 1 : 0;
+	if ( backPrioritySeen )
+		cfgMirrorBackPriority = ( timingValues[ 62 ] == 0 ) ? 0 : 1;
 
 	return 1;
 }

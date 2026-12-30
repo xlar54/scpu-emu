@@ -1211,27 +1211,114 @@ static bool c64LineInSpriteFetchSpan( const u8 *vic, u16 line )
 	return false;
 }
 
+// K510 additions, all confined to the in-picture branch (see supercpu.h at
+// SCPU_MIRROR_DISPLAY_CHUNK_DEFAULT): displayChunk bounds the physical burst
+// inside the picture; with yieldToIRQ, /IRQ is sampled before each in-picture
+// burst and an asserted line ends the opportunity (bounded by yieldRun, counted
+// in yields); with activeAhead, active matrix/bitmap bytes whose text row the
+// beam has not yet reached are delivered inside the picture instead of waiting
+// for the border.
 static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
                                      const C64Signals &sig, u32 displayBudget,
                                      u32 transferBudget, u32 screenBudget,
 	                                 const u8 *vicShadow, u32 screenBase,
 	                                 u32 bitmapBase,
-	                                 bool stageMapRefresh )
+	                                 bool stageMapRefresh,
+	                                 u32 displayChunk, bool yieldToIRQ,
+	                                 bool irqTakeable, u32 deepTransferBudget,
+	                                 u32 &yieldRun, u64 &yields,
+	                                 u64 *yieldDetail,
+	                                 bool activeAhead,
+	                                 const CC64Memory &mem )
 {
 	const u32 perLine  = c64CyclesPerLine( sig.video );
 	const u32 lines    = c64RasterLines( sig.video );
 	const u32 maxChunk = 64;
+	const u32 firstDisplayLine = c64DisplayFirstLine( sig.video );
 	u32 displayLeft = displayBudget;
 	u32 transferLeft = transferBudget;
 	u32 screenLeft = screenBudget;
+	// K511 deep-queue border installment; inside the picture the display
+	// ration still bounds every cold byte, so only the border sees it.
+	if ( deepTransferBudget > transferLeft
+	     && buffer.pending() > SCPU_MIRROR_DEEP_QUEUE_BYTES )
+		transferLeft = deepTransferBudget;
 
 	while ( !buffer.empty() && ( transferLeft != 0 || screenLeft != 0 ) )
 	{
+		// K520: BEFORE THE RASTER QUERY, which is itself three physical reads
+		// (5 to 7 C64 cycles with the guest stopped). In turbo with a raster
+		// chain running, stay off the bus entirely from just before a
+		// predicted edge until its handler has acknowledged, and while the
+		// line is asserted and takeable. The first is a transient window and
+		// is not charged to the yield bound; the second uses the same bound
+		// as the asserted-line rule below.
+		if ( yieldToIRQ && mem.turboRasterChain() )
+		{
+			if ( mem.turboHandlerWindow( bus.hostCycles() ) )
+			{
+				yields++;
+				if ( yieldDetail ) yieldDetail[ 1 ]++;
+				break;
+			}
+			if ( irqTakeable && yieldRun < SCPU_MIRROR_IRQ_YIELD_LIMIT
+			     && bus.irqAsserted() )
+			{
+				yieldRun++;
+				yields++;
+				if ( yieldDetail ) yieldDetail[ 0 ]++;
+				break;
+			}
+		}
 		const u16 line = bus.rasterLine();
+		const_cast<CC64Memory &>( mem ).noteBeamSample( line, bus.hostCycles() );	// K524
 		u32 budgetBytes;
 		bool inDisplay = false;
 		bool displayPriority = false;
 		u32 priorityBase = 0xFFFFFFFF, priorityLen = 0;
+		u32 aheadRow = 0xFFFFFFFF;
+		// K522: the buffer the program flipped away from, if any.
+		bool backBurst = false;
+		const bool backPriority = mem.backPriorityActive();
+		// K524: the graphics range is the bitmap, or in turbo text mode the
+		// 2K character set. A character set cannot be delivered by rows, so
+		// inside the picture it is held whole and the border completes it:
+		// Metal Dust animates its stars by rewriting glyphs, and piecemeal
+		// in-picture delivery showed a star at its new place before the old
+		// one was erased.
+		u32 gfxBase = bitmapBase, gfxLen = 8000;
+		bool gfxRows = true;
+		if ( gfxBase >= 0x10000 && mem.charsetHoldActive() )
+		{
+			u32 l = 0;
+			gfxBase = mem.activeGraphicsBase( l );
+			gfxLen = l;
+			gfxRows = false;
+		}
+		// A back range is usable only while nothing the VIC is showing lies
+		// inside it.
+		u32 backBase[ 2 ], backLen[ 2 ];
+		bool backPend[ 2 ];
+		for ( u32 i = 0; i < 2; i++ )
+		{
+			backBase[ i ] = backPriority ? mem.m_BackBase[ i ] : 0xFFFFFFFF;
+			backLen[ i ]  = mem.m_BackLen[ i ];
+			// K525 (CODEX, CHT 02:41): full interval intersection with the
+			// active matrix and the active graphics range, not a test of
+			// their bases -- a back range INSIDE the active charset leaked
+			// past the charset hold.
+			const u32 b0 = backBase[ i ], b1 = backBase[ i ] + backLen[ i ];
+			const bool shows =
+			    ( screenBase < 0x10000 && screenBase < b1
+			      && screenBase + SCPU_VIC_MATRIX_BYTES > b0 )
+			 || ( gfxBase < 0x10000 && gfxBase < b1 && gfxBase + gfxLen > b0 );
+			backPend[ i ] = backBase[ i ] < 0x10000 && backLen[ i ] && !shows
+			    && buffer.hasPendingInRange( backBase[ i ], backLen[ i ], false );
+		}
+		const bool backScreenPending = backPend[ 0 ];
+		const bool backBitmapPending = !backPend[ 0 ] && backPend[ 1 ];
+		const u32 backScreen = backBase[ 0 ], backBitmap = backBase[ 1 ];
+		const u32 backPriLen = backPend[ 0 ] ? backLen[ 0 ] : backLen[ 1 ];
 
 		if ( c64RasterIsSafeForBulkTransfer( sig.video, line ) )
 		{
@@ -1245,9 +1332,9 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 			                        && buffer.hasPendingInRange(
 			                             screenBase, SCPU_VIC_MATRIX_BYTES,
 			                             stageMapRefresh );
-			const bool bitmapPending = bitmapBase < 0x10000
+			const bool bitmapPending = gfxBase < 0x10000
 			                        && buffer.hasPendingInRange(
-			                             bitmapBase, 8000, stageMapRefresh );
+			                             gfxBase, gfxLen, stageMapRefresh );
 			if ( screenPending || bitmapPending )
 			{
 				// Do not spend this opportunity on general FIFO traffic while a
@@ -1260,8 +1347,18 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 				// that VSP can expose, as well as bitmap colour selection. The bitmap
 				// consumes the remaining hidden opportunities
 				// and converges over subsequent frames without visible-picture tears.
-				priorityBase = screenPending ? screenBase : bitmapBase;
-				priorityLen = screenPending ? SCPU_VIC_MATRIX_BYTES : 8000;
+				priorityBase = screenPending ? screenBase : gfxBase;
+				priorityLen = screenPending ? SCPU_VIC_MATRIX_BYTES : gfxLen;
+				if ( budgetBytes > screenLeft ) budgetBytes = screenLeft;
+			}
+			else if ( backPriority && screenLeft != 0
+			          && ( backScreenPending || backBitmapPending ) )
+			{
+				// K522: the hidden buffer next, ahead of general traffic.
+				displayPriority = true;
+				backBurst = true;
+				priorityBase = backScreenPending ? backScreen : backBitmap;
+				priorityLen = backPriLen;
 				if ( budgetBytes > screenLeft ) budgetBytes = screenLeft;
 			}
 			else
@@ -1270,27 +1367,218 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 				if ( budgetBytes > transferLeft ) budgetBytes = transferLeft;
 			}
 		}
-		else if ( line < lines && displayLeft != 0 && transferLeft != 0
-		          && !c64LineInSpriteFetchSpan( vicShadow, line ) )
+		else if ( line < lines && !c64LineInSpriteFetchSpan( vicShadow, line ) )
 		{
-			// A real line, inside the picture, with ration left, and no
-			// sprite fetching nearby. Sprite fetch lines defer to the next
-			// slice rather than risk the burst/BA race; the border branch
-			// keeps delivering regardless, because parked multiplexer
-			// sprites would otherwise starve it permanently.
+			// A real line, inside the picture, and no sprite fetching nearby.
+			// Sprite fetch lines defer to the next slice rather than risk the
+			// burst/BA race; the border branch keeps delivering regardless,
+			// because parked multiplexer sprites would otherwise starve it
+			// permanently.
 			inDisplay = true;
-			budgetBytes = displayLeft < transferLeft ? displayLeft : transferLeft;
+			// K510 beam-ahead row: the first text row the beam has not
+			// reached, with two lines of margin for the burst itself. Row r
+			// occupies lines first+8r..first+8r+7, so r is ahead when
+			// first+8r > line+2.
+			if ( activeAhead )
+				aheadRow = ( (u32)line + 2 < firstDisplayLine )
+				         ? 0 : ( ( (u32)line + 2 - firstDisplayLine ) / 8 ) + 1;
+			// K511: active matrix/bitmap rows still ahead of the beam are THIS
+			// frame's picture; a byte owed there shows the previous frame's
+			// pixels in a cell the beam is about to draw. They take the same
+			// dedicated allowance the border gives an incomplete matrix, not
+			// the general in-picture ration, so a flush that was still owed at
+			// the flip is caught up ahead of the beam instead of being shown
+			// stale and finished in the next border. The installment is still
+			// one short burst, re-sampled against the raster and the IRQ rules
+			// before the next. Matrix rows first (colour selection), then the
+			// bitmap.
+			bool aheadPending = false;
+			if ( aheadRow < 25 && screenLeft != 0 )
+			{
+				if ( screenBase < 0x10000
+				     && buffer.hasPendingInRange( screenBase + aheadRow * 40,
+				                                  ( 25 - aheadRow ) * 40,
+				                                  stageMapRefresh ) )
+				{
+					priorityBase = screenBase + aheadRow * 40;
+					priorityLen  = ( 25 - aheadRow ) * 40;
+					aheadPending = true;
+				}
+				else if ( gfxRows && bitmapBase < 0x10000
+				          && buffer.hasPendingInRange( bitmapBase + aheadRow * 320,
+				                                       ( 25 - aheadRow ) * 320,
+				                                       stageMapRefresh ) )
+				{
+					priorityBase = bitmapBase + aheadRow * 320;
+					priorityLen  = ( 25 - aheadRow ) * 320;
+					aheadPending = true;
+				}
+			}
+			if ( aheadPending )
+			{
+				displayPriority = true;
+				budgetBytes = screenLeft;
+			}
+			else if ( backPriority && screenLeft != 0
+			          && ( backScreenPending || backBitmapPending ) )
+			{
+				// K522: hidden, so the whole range is fair game mid-picture.
+				displayPriority = true;
+				backBurst = true;
+				priorityBase = backScreenPending ? backScreen : backBitmap;
+				priorityLen = backPriLen;
+				budgetBytes = screenLeft;
+			}
+			else if ( displayLeft != 0 && transferLeft != 0 )
+				budgetBytes = displayLeft < transferLeft ? displayLeft : transferLeft;
+			else
+				break;		// the in-picture ration is spent
 		}
 		else
 		{
-			// Torn or unknown raster, or the display ration is spent. An
-			// unusable sample must never authorize a transfer.
+			// Torn or unknown raster. An unusable sample must never authorize
+			// a transfer.
 			break;
 		}
 
-		const u32 chunk = budgetBytes < maxChunk ? budgetBytes : maxChunk;
-		if ( chunk == 0 )
+		const u32 chunkCap = inDisplay ? displayChunk : maxChunk;
+		const u32 chunk0 = budgetBytes < chunkCap ? budgetBytes : chunkCap;
+		if ( chunk0 == 0 )
 			break;
+
+		// K510/K511 IRQ yield. A burst here stops the guest for its whole
+		// length while the real /IRQ waits; a raster handler that should have
+		// run at the top of that burst runs a line or two low -- and when the
+		// NEXT compare in a chain of raster interrupts is only a line further
+		// on, the handler sets it after the beam has passed it and the whole
+		// chain slips to the next frame. Super Galaxy Rescue 64's sky gradient
+		// is such a chain, one step every two lines, and the K510 card round
+		// showed its chain taking 44-50 ms a pass instead of 20. Two rules, both
+		// only while the guest can take the interrupt (I clear) and the VIC
+		// raster interrupt is enabled: an asserted line ends the opportunity
+		// now; a compare that is imminent shrinks the burst so it ends before
+		// the compare line, or ends the opportunity when there is no room. Both
+		// are bounded by the same consecutive-yield limit, so a program whose
+		// compare is always a line away still gets drained every ninth time.
+		u32 chunk = chunk0;
+		bool forcedBurst = false;	// K515: the bound expired; one burst, then out
+		if ( yieldToIRQ )
+		{
+			// The asserted-line rule needs the guest ABLE to take the interrupt;
+			// the imminent-compare rule does not. The guest sitting with I set
+			// is very often the raster handler itself, about to set the next
+			// compare of its chain -- a full burst there is exactly the slip.
+			const bool asserted = irqTakeable && bus.irqAsserted();
+			bool yieldNow = asserted;
+			// K515: a yield the edge clock asked for. It is not a stall of
+			// the flusher -- the clock will find room after the next handler
+			// -- so it is counted but never charged against the bound.
+			bool clockedYield = false;
+			if ( !yieldNow && ( vicShadow[ 0x1A ] & 0x01 ) && line < lines )
+			{
+				const u32 compare = (u32)vicShadow[ 0x12 ]
+				                  | ( ( vicShadow[ 0x11 ] & 0x80 ) ? 0x100u : 0u );
+				if ( compare < lines )
+				{
+					// Lines until the compare line begins, less the one the
+					// beam is already part-way through.
+					const u32 toIRQ = ( compare + lines - line ) % lines;
+					// K515: CYCLE-ACCURATE SIZING FROM THE RASTER EDGE. The
+					// line-granular rule below cannot tell cycle 20 of the line
+					// before a compare from cycle 60, so it yields for the whole
+					// line, and a chain that steps every line (Galaxy Rescue's
+					// flight: 177,178,179 ... 187-191) exhausted its bound and
+					// then got a forced burst every iteration -- the K514 ring's
+					// s84 stops straddling the edge. The newest raster edge is a
+					// beam clock good to a cycle or two (CC64Memory::irqEdgeClock),
+					// cross-checked here against the physical line just read.
+					// With it: the room before the next compare line is known in
+					// cycles, less a 12-cycle margin for the handler's start,
+					// shrunk by a badline's steal when the burst would start
+					// inside one, and converted at 1.5 cycles a byte.
+					u32 sinceEdge = 0, edgeLine = 0;
+					bool clocked = false;
+					if ( mem.irqEdgeClock( bus.hostCycles(), sinceEdge, edgeLine )
+					     && edgeLine < lines )
+					{
+						const u32 linesSince = sinceEdge / perLine;
+						if ( ( edgeLine + linesSince ) % lines == (u32)line )
+						{
+							clocked = true;
+							// The edge is sampled about a cycle after cycle 0.
+							const u32 cycleInLine = sinceEdge - linesSince * perLine + 1;
+							u32 toEdge = 0;
+							if ( toIRQ != 0 && toIRQ * perLine > cycleInLine )
+								toEdge = toIRQ * perLine - cycleInLine;
+							// A burst that starts on a badline before its release
+							// at cycle 55 is held for the steal: no room until then.
+							const bool badline = ( vicShadow[ 0x11 ] & 0x10 )
+							                  && line >= 0x30 && line <= 0xF7
+							                  && ( ( line & 7 ) == ( vicShadow[ 0x11 ] & 7 ) );
+							if ( badline && cycleInLine < 55 )
+								toEdge = 0;
+							const u32 margin = 12;
+							const u32 room = toEdge > margin
+							               ? ( ( toEdge - margin ) * 2 ) / 3 : 0;
+							if ( room < 4 )
+							{
+								yieldNow = true;
+								clockedYield = true;
+							}
+							else if ( chunk > room )
+							{
+								chunk = room;
+								if ( yieldDetail ) yieldDetail[ 2 ]++;
+							}
+						}
+					}
+					if ( !clocked )
+					{
+						if ( toIRQ <= 1 )
+							yieldNow = true;
+						else
+						{
+							const u32 room = ( toIRQ - 1 ) * SCPU_MIRROR_BYTES_PER_LINE;
+							if ( chunk > room )
+							{
+								chunk = room;
+								if ( yieldDetail ) yieldDetail[ 2 ]++;
+							}
+						}
+					}
+				}
+			}
+			if ( yieldNow )
+			{
+				if ( clockedYield )
+				{
+					yields++;
+					if ( yieldDetail ) yieldDetail[ 1 ]++;
+					break;
+				}
+				if ( yieldRun < SCPU_MIRROR_IRQ_YIELD_LIMIT )
+				{
+					yieldRun++;
+					yields++;
+					if ( yieldDetail ) yieldDetail[ asserted ? 0 : 1 ]++;
+					break;
+				}
+				// The bound expired: progress regardless, but a short burst --
+				// a quarter of a line, about 11 cycles -- and then the
+				// opportunity ENDS (K515). Through K514 this fell through to the
+				// next iteration with the bound still expired, so the "short"
+				// burst repeated until the ration was spent: 64 bytes and more
+				// across a compare the rule had just judged imminent. The bound
+				// stays expired until an iteration finds no reason to yield, so
+				// a compare that is ALWAYS a line away (a torn raster, a stuck
+				// program) still drains at one short burst per opportunity.
+				chunk = SCPU_MIRROR_BYTES_PER_LINE / 4;
+				if ( chunk > chunk0 ) chunk = chunk0;
+				forcedBurst = true;
+			}
+			else
+				yieldRun = 0;
+		}
 
 		const u32 before = buffer.pending();
 		if ( displayPriority )
@@ -1300,7 +1588,8 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 			// the same short installments: while the beam is outside the
 			// picture a partially updated matrix is invisible, and completing
 			// it before general traffic prevents an old/new one-character
-			// composite from appearing on the next frame.
+			// composite from appearing on the next frame. Inside the picture
+			// (K511) the range is the active rows ahead of the beam.
 			buffer.flushRangeUpTo( priorityBase, priorityLen, chunk,
 			                       stageMapRefresh );
 		}
@@ -1309,10 +1598,11 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 			// Inside the picture, skip both active sprite shapes and the active
 			// screen matrix while continuing past them to cold traffic. Outside
 			// it, any leftover installment is ordinary FIFO delivery.
+			buffer.setGraphicsRange( gfxLen, gfxRows );
 			buffer.flushUpToPolicy( chunk, inDisplay,
 			                        inDisplay ? screenBase : 0xFFFFFFFF,
-			                        inDisplay ? bitmapBase : 0xFFFFFFFF,
-			                        stageMapRefresh );
+			                        inDisplay ? gfxBase : 0xFFFFFFFF,
+			                        stageMapRefresh, aheadRow );
 		}
 		const u32 after = buffer.pending();
 
@@ -1321,6 +1611,8 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 			break;
 
 		const u32 sent = before - after;
+		if ( backBurst )
+			const_cast<CC64Memory &>( mem ).m_BackPriorityBytes += sent;
 		if ( displayPriority )
 			screenLeft = ( screenLeft > sent ) ? ( screenLeft - sent ) : 0;
 		else
@@ -1329,6 +1621,8 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 			if ( inDisplay )
 				displayLeft = ( displayLeft > sent ) ? ( displayLeft - sent ) : 0;
 		}
+		if ( forcedBurst )
+			break;
 	}
 }
 
@@ -1336,6 +1630,8 @@ u64 CSuperCPU::runFrame()
 {
 	if ( !m_CPU || !m_Bus )
 		return 0;
+	m_FramesRun++;
+	m_Memory.noteFrameForFlips();		// K522
 
 	// One frame of C64 time, scaled by the accelerator's current speed: in
 	// turbo we execute twenty times as many instructions per frame as the host
@@ -1377,6 +1673,15 @@ u64 CSuperCPU::runFrame()
 		return defer;
 	};
 	bool rasterCritical = m_Memory.mirrorDeferWindowOpen();
+	// K524: keep the beam reference alive when nothing else is reading the
+	// raster (an idle mirror): one read every couple of frames, turbo with
+	// the raster interrupt enabled only, never inside a deferral window.
+	if ( !rasterCritical && m_Memory.turboRasterChain()
+	     && m_Memory.beamRefStale( m_Bus->hostCycles() ) )
+	{
+		const u16 beamLine = m_Bus->rasterLine();
+		m_Memory.noteBeamSample( beamLine, m_Bus->hostCycles() );
+	}
 	updateIECEpochDiagnostic();
 	// Measurement-only K442 observer. It remains completely passive until
 	// Mario's own phase byte proves gameplay, then takes three bounded, guarded
@@ -1478,7 +1783,16 @@ u64 CSuperCPU::runFrame()
 			                         m_Memory.m_VICRegShadow,
 			                         m_Memory.activeScreenBase(),
 			                         m_Memory.activeBitmapBase(),
-			                         stageMapRefresh );
+			                         stageMapRefresh,
+			                         m_MirrorDisplayChunk,
+			                         m_MirrorIRQYield, m_CPU->irqEnabled(),
+			                         ( m_MirrorDeepBorder
+			                           && currentClockHz() == SCPU_TURBO_HZ
+			                           && !m_Memory.iecThrottleActive() )
+			                           ? SCPU_MIRROR_DEEP_BORDER_BYTES_PER_OPPORTUNITY
+			                           : transferPerOpportunity,
+			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
+			                         m_MirrorActiveAhead, m_Memory );
 		}
 
 		// Physical-C64 display DRAM can acquire sparse stored single-bit errors
@@ -1494,7 +1808,8 @@ u64 CSuperCPU::runFrame()
 		     && scrubBitmapBase < 0x10000
 		     && ( m_Memory.m_VICRegShadow[ 0x11 ] & 0x10 )
 		     && !m_Memory.iecBusActive() && m_WriteBuffer.empty()
-		     && ticksUsed < frameTicks )
+		     && ticksUsed < frameTicks
+		     && !m_Memory.turboHandlerWindow( m_Bus->hostCycles() ) )	// K520
 		{
 			m_Memory.noteGuestStopCause( SCPU_GUEST_STOP_RASTER );
 			const u16 scrubLine = m_Bus->rasterLine();
@@ -1571,7 +1886,16 @@ u64 CSuperCPU::runFrame()
 			                         m_Memory.m_VICRegShadow,
 			                         m_Memory.activeScreenBase(),
 			                         m_Memory.activeBitmapBase(),
-			                         stageMapRefresh );
+			                         stageMapRefresh,
+			                         m_MirrorDisplayChunk,
+			                         m_MirrorIRQYield, m_CPU->irqEnabled(),
+			                         ( m_MirrorDeepBorder
+			                           && currentClockHz() == SCPU_TURBO_HZ
+			                           && !m_Memory.iecThrottleActive() )
+			                           ? SCPU_MIRROR_DEEP_BORDER_BYTES_PER_OPPORTUNITY
+			                           : transferPerOpportunity,
+			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
+			                         m_MirrorActiveAhead, m_Memory );
 
 			// Spare border time goes to convergence: re-deliver a slice of
 			// clean shadow so real DRAM provably approaches shadow no matter

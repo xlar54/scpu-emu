@@ -465,6 +465,7 @@ bool CWriteBuffer::onRamWrite( u16 addr, u8 value )
 	     && (u32)addr >= s_RangeWriteCountBase
 	     && (u32)addr - s_RangeWriteCountBase < s_RangeWriteCountLength )
 		s_RangeWriteCountAccepted++;
+	if ( m_AcceptTap ) m_AcceptTap( m_AcceptTapContext, addr );
 	m_PendingValue[ addr ] = value;
 
 	if ( isDirty( addr ) )
@@ -611,7 +612,8 @@ void CWriteBuffer::endRangeWriteCount( u64 &accepted, u64 &coalesced )
 u32 CWriteBuffer::flushSelectedChunk( u32 maxBytes, bool deferHot,
 	                                  u32 displayBase, u32 displayLen,
 	                                  bool displayOnly,
-	                                  u32 displayBase2, u32 displayLen2 )
+	                                  u32 displayBase2, u32 displayLen2,
+	                                  u32 aheadRow )
 {
 	syncPhysicalMapGeneration();
 	if ( m_Count == 0 || maxBytes == 0 || !m_Bus )
@@ -629,7 +631,8 @@ u32 CWriteBuffer::flushSelectedChunk( u32 maxBytes, bool deferHot,
 	while ( examined < original && selected < maxBytes && m_Count != 0 )
 	{
 		const u16 a = m_List[ m_Head ];
-		const bool inDisplay = addressInRange( a, displayBase, displayLen )
+		const bool inScreen = addressInRange( a, displayBase, displayLen );
+		const bool inDisplay = inScreen
 		                    || addressInRange( a, displayBase2, displayLen2 );
 		bool hot = false;
 		if ( deferHot && m_HotBlocks )
@@ -637,7 +640,24 @@ u32 CWriteBuffer::flushSelectedChunk( u32 maxBytes, bool deferHot,
 			const u32 blk = (u32)a >> 6;
 			hot = ( ( m_HotBlocks[ blk >> 6 ] >> ( blk & 63 ) ) & 1 ) != 0;
 		}
-		const bool take = displayOnly ? inDisplay : ( !inDisplay && !hot );
+		bool take;
+		if ( displayOnly )
+			take = inDisplay;
+		else if ( !inDisplay )
+			take = !hot;
+		else if ( hot || aheadRow == 0xFFFFFFFF )
+			take = false;
+		else
+		{
+			// K510: an active matrix/bitmap byte is delivered inside the picture
+			// when its text row is still ahead of the beam. displayBase is the
+			// 1024-byte matrix ring (40 bytes a row, tail beyond row 24 never
+			// eligible), displayBase2 the 8000-byte bitmap (320 a row).
+			const u32 row = inScreen ? ( (u32)a - displayBase ) / 40
+			                         : ( (u32)a - displayBase2 ) / 320;
+			take = row < 25 && row >= aheadRow
+			    && ( inScreen || m_GraphicsRowAhead );		// K524
+		}
 		examined++;
 
 		if ( !take )
@@ -687,7 +707,7 @@ u32 CWriteBuffer::flushSelectedChunk( u32 maxBytes, bool deferHot,
 
 u32 CWriteBuffer::flushUpToPolicy( u32 maxBytes, bool deferHot,
 	                               u32 screenBase, u32 bitmapBase,
-	                               bool stageMapRefresh )
+	                               bool stageMapRefresh, u32 aheadRow )
 {
 	if ( maxBytes == 0 )
 		return pending();
@@ -695,7 +715,7 @@ u32 CWriteBuffer::flushUpToPolicy( u32 maxBytes, bool deferHot,
 		servicePendingMapRefresh( maxBytes );
 	if ( m_Count == 0 )
 		return pending();
-	if ( noProgressCacheMatches( deferHot, screenBase, bitmapBase ) )
+	if ( noProgressCacheMatches( deferHot, screenBase, bitmapBase, aheadRow ) )
 	{
 		m_PolicyNoProgressCacheHits++;
 		return pending();
@@ -718,11 +738,11 @@ u32 CWriteBuffer::flushUpToPolicy( u32 maxBytes, bool deferHot,
 	{
 		const u32 n = flushSelectedChunk( maxBytes - sent, deferHot,
 		                                  screenBase, SCPU_VIC_MATRIX_BYTES, false,
-		                                  bitmapBase, 8000 );
+		                                  bitmapBase, m_GraphicsLen, aheadRow );
 		if ( n == 0 )
 		{
 			m_PolicyZeroProgressScans++;
-			rememberNoProgress( deferHot, screenBase, bitmapBase );
+			rememberNoProgress( deferHot, screenBase, bitmapBase, aheadRow );
 			break;
 		}
 		sent += n;

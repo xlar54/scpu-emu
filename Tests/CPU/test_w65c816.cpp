@@ -1475,3 +1475,155 @@ TEST( w65c816_progress_detector_does_nothing_at_all_when_disabled )
 	f.cpu.run( 10000000 );
 	CHECK( f.cpu.m_ProgEpochs > 0 );
 }
+
+// ---------------------------------------------------------------------------
+// K525: the fast path against the generic path, in both modes it runs in
+// ---------------------------------------------------------------------------
+//
+// The flattened cases were written for emulation mode and proven there against
+// CM6502. K525 lets them run in native mode with 8-bit A and index, where there
+// is no second core to compare with -- so the comparison is the generic switch
+// of the same core. One instruction, random registers and memory, executed
+// twice from identical state: once normally, once with s_NoFastPath forcing
+// the generic path. Registers, flags, cycles, bus ticks and every bus access
+// in order must match.
+
+static inline u8 k525Fill( u32 a )
+{
+	u32 h = a * 2654435761u;
+	h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
+	return (u8)h;
+}
+
+struct K525Regs
+{
+	u16 c, x, y, s, d, pc; u8 pbr, dbr, p; bool e; u64 cycles; u64 ticks;
+};
+
+static void k525Load( W65Fixture &f, const K525Regs &r )
+{
+	f.cpu.m_C = r.c; f.cpu.m_X = r.x; f.cpu.m_Y = r.y; f.cpu.m_S = r.s;
+	f.cpu.m_D = r.d; f.cpu.m_PC = r.pc; f.cpu.m_PBR = r.pbr;
+	f.cpu.m_DBR = r.dbr; f.cpu.m_P = r.p; f.cpu.m_E = r.e;
+	f.cpu.applyE();
+	f.bus.m_Ticks = 0; f.bus.m_TickLogCount = 0;
+	f.bus.clearLog();
+}
+
+static void k525Save( W65Fixture &f, K525Regs &r, u64 cyclesBefore )
+{
+	r.c = f.cpu.m_C; r.x = f.cpu.m_X; r.y = f.cpu.m_Y; r.s = f.cpu.m_S;
+	r.d = f.cpu.m_D; r.pc = f.cpu.m_PC; r.pbr = f.cpu.m_PBR;
+	r.dbr = f.cpu.m_DBR; r.p = f.cpu.m_P; r.e = f.cpu.m_E;
+	r.cycles = f.cpu.cycles() - cyclesBefore; r.ticks = f.bus.m_Ticks;
+}
+
+TEST( w65c816_fast_path_matches_generic_path_native_and_emulation )
+{
+	// opcode, total length
+	static const u8 ops[][ 2 ] = {
+		{0xA9,2},{0xA5,2},{0xAD,3},{0xBD,3},{0xB9,3},{0xA2,2},{0xA0,2},{0x85,2},
+		{0x8D,3},{0x49,2},{0x29,2},{0x09,2},{0xC9,2},{0xE8,1},{0xCA,1},{0xC8,1},
+		{0x88,1},{0x10,2},{0x30,2},{0x90,2},{0xB0,2},{0xD0,2},{0xF0,2},{0x4C,3},
+		{0x20,3},{0x60,1},{0xA6,2},{0xA4,2},{0x86,2},{0x84,2},{0xAA,1},{0xA8,1},
+		{0x8A,1},{0x98,1},{0xB1,2},{0x91,2},{0x9D,3},{0x99,3},{0xAF,4},{0xBF,4},
+		{0x8F,4},{0x9F,4},{0x18,1},{0x38,1},
+	};
+	const u32 nOps = sizeof( ops ) / sizeof( ops[ 0 ] );
+
+	const u8 boot[] = { 0xEA };
+	W65Fixture f( boot, sizeof( boot ) );
+	for ( u32 a = 0; a < ( 1u << 24 ); a++ ) s_Mem[ a ] = k525Fill( a );
+
+	u32 seed = 0x5C9D525u;
+	auto rnd = [ &seed ]() -> u32
+	{
+		seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed;
+	};
+
+	u32 mismatches = 0;
+	for ( u32 mode = 0; mode < 2; mode++ )		// 0 = native 8/8, 1 = emulation
+	for ( u32 o = 0; o < nOps; o++ )
+	for ( u32 trial = 0; trial < 400; trial++ )
+	{
+		K525Regs in;
+		in.e   = ( mode == 1 );
+		in.c   = (u16)rnd();
+		in.x   = (u16)( rnd() & 0xFF );
+		in.y   = (u16)( rnd() & 0xFF );
+		in.s   = in.e ? (u16)( 0x0100 | ( rnd() & 0xFF ) ) : (u16)rnd();
+		in.d   = ( rnd() & 1 ) ? (u16)( rnd() & 0xFF00 ) : (u16)rnd();
+		// Keep the instruction clear of the bank edge: PC wrap inside an
+		// instruction is the generic fetch's business, not this comparison's.
+		in.pc  = (u16)( rnd() % 0xFFF0 );
+		in.pbr = (u8)rnd();
+		in.dbr = (u8)rnd();
+		in.p   = (u8)( rnd() | W65_M | W65_X );
+		in.cycles = 0; in.ticks = 0;
+
+		const u32 at = ( (u32)in.pbr << 16 ) | in.pc;
+		u8 code[ 4 ];
+		code[ 0 ] = ops[ o ][ 0 ];
+		for ( u32 i = 1; i < 4; i++ ) code[ i ] = (u8)rnd();
+		// Sometimes aim absolute forms at the page edge so the crossing
+		// arithmetic is exercised far more often than chance would.
+		if ( ( rnd() & 3 ) == 0 ) code[ 1 ] = (u8)( 0xF0 | ( rnd() & 0x0F ) );
+
+		K525Regs out[ 2 ];
+		CW65Bus::Access log[ 2 ][ 16 ];
+		u32 logCount[ 2 ];
+
+		for ( u32 pass = 0; pass < 2; pass++ )
+		{
+			for ( u32 i = 0; i < ops[ o ][ 1 ]; i++ ) s_Mem[ at + i ] = code[ i ];
+			k525Load( f, in );
+			CW65C816::s_NoFastPath = ( pass == 1 );
+			const u64 before = f.cpu.cycles();
+			f.cpu.step();
+			CW65C816::s_NoFastPath = false;
+			k525Save( f, out[ pass ], before );
+			logCount[ pass ] = f.bus.m_LogCount;
+			for ( u32 i = 0; i < f.bus.m_LogCount && i < 16; i++ )
+			{
+				log[ pass ][ i ] = f.bus.m_Log[ i ];
+				if ( f.bus.m_Log[ i ].write )
+					s_Mem[ f.bus.m_Log[ i ].addr ] = k525Fill( f.bus.m_Log[ i ].addr );
+			}
+			for ( u32 i = 0; i < 4; i++ ) s_Mem[ at + i ] = k525Fill( at + i );
+		}
+
+		bool same = out[ 0 ].c == out[ 1 ].c && out[ 0 ].x == out[ 1 ].x
+		    && out[ 0 ].y == out[ 1 ].y && out[ 0 ].s == out[ 1 ].s
+		    && out[ 0 ].d == out[ 1 ].d && out[ 0 ].pc == out[ 1 ].pc
+		    && out[ 0 ].pbr == out[ 1 ].pbr && out[ 0 ].dbr == out[ 1 ].dbr
+		    && out[ 0 ].p == out[ 1 ].p && out[ 0 ].e == out[ 1 ].e
+		    && out[ 0 ].cycles == out[ 1 ].cycles
+		    && out[ 0 ].ticks == out[ 1 ].ticks
+		    && logCount[ 0 ] == logCount[ 1 ];
+		for ( u32 i = 0; same && i < logCount[ 0 ] && i < 16; i++ )
+			same = log[ 0 ][ i ].addr == log[ 1 ][ i ].addr
+			    && log[ 0 ][ i ].value == log[ 1 ][ i ].value
+			    && log[ 0 ][ i ].write == log[ 1 ][ i ].write
+			    && log[ 0 ][ i ].ticksBefore == log[ 1 ][ i ].ticksBefore;
+
+		if ( !same && mismatches++ < 6 )
+		{
+			std::printf( "  K525 mismatch: %s op %02X %02X %02X %02X  X=%02X Y=%02X D=%04X DBR=%02X\n"
+			             "    fast:    C=%04X X=%04X Y=%04X S=%04X PC=%04X P=%02X cyc=%u ticks=%u acc=%u\n"
+			             "    generic: C=%04X X=%04X Y=%04X S=%04X PC=%04X P=%02X cyc=%u ticks=%u acc=%u\n",
+			             in.e ? "emu" : "native", code[ 0 ], code[ 1 ], code[ 2 ], code[ 3 ],
+			             in.x, in.y, in.d, in.dbr,
+			             out[ 0 ].c, out[ 0 ].x, out[ 0 ].y, out[ 0 ].s, out[ 0 ].pc, out[ 0 ].p,
+			             (unsigned)out[ 0 ].cycles, (unsigned)out[ 0 ].ticks, (unsigned)logCount[ 0 ],
+			             out[ 1 ].c, out[ 1 ].x, out[ 1 ].y, out[ 1 ].s, out[ 1 ].pc, out[ 1 ].p,
+			             (unsigned)out[ 1 ].cycles, (unsigned)out[ 1 ].ticks, (unsigned)logCount[ 1 ] );
+			for ( u32 pass = 0; pass < 2; pass++ )
+				for ( u32 i = 0; i < logCount[ pass ] && i < 16; i++ )
+					std::printf( "      %u %c %06X=%02X @%u\n", (unsigned)pass,
+					             log[ pass ][ i ].write ? 'W' : 'R',
+					             (unsigned)log[ pass ][ i ].addr, log[ pass ][ i ].value,
+					             (unsigned)log[ pass ][ i ].ticksBefore );
+		}
+	}
+	CHECK_EQ( mismatches, 0u );
+}

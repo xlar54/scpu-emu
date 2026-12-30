@@ -29,7 +29,7 @@
 #define _config_h
 
 
-#define TIMING_NAMES 57
+#define TIMING_NAMES 63
 const char timingNames[][32] = {
 	"WAIT_FOR_SIGNALS", 
 	"WAIT_CYCLE_READ", 
@@ -240,6 +240,28 @@ const char timingNames[][32] = {
 	// time the card is pulled the intro that mattered is long overwritten;
 	// with this on, the ring is the intro's windowed writes. Default 0.
 	"VSP_TRACE_WINDOW_ONLY",
+	// K510 in-picture mirror delivery; see CSuperCPU and default.cfg. The
+	// physical burst size inside the picture (1..64, default 64); the /IRQ
+	// yield before each such burst (default on); beam-ahead delivery of active
+	// matrix/bitmap rows the beam has not reached (default on).
+	"MIRROR_DISPLAY_CHUNK",
+	"MIRROR_IRQ_YIELD",
+	"MIRROR_ACTIVE_AHEAD",
+	// K514: let a CPU write that finds BA low proceed when BA fell less than
+	// three cycles ago, as a 6510 does (AEC is still the CPU's through cycle
+	// 14 of a badline). 1 (default) on; exact 0 restores the K513 stall on
+	// every write. See HANDLE_BUS_AVAILABLE in Bus/RAD/lowlevel_dma.h.
+	"BA_WRITE_GRACE",
+	// K520: the per-write stamps of the raster-interrupt event ring (W A M V B
+	// P) and the turbo $D011/$D012 entries of the control-write ring. 0
+	// (default) leaves only edges, takes, repairs and losses: each stamp is a
+	// host-clock read and a core probe on the handler's own path, and together
+	// they pushed consecutive VIC writes a C64 cycle apart. 1 restores them
+	// for a capture.
+	"IRQ_RING_DETAIL",
+	// K522: flush the buffer a double-buffered program flipped away from
+	// ahead of general mirror traffic. 1 (default) on, exact 0 off.
+	"MIRROR_BACK_PRIORITY",
 };
 
 // A missing comma between two entries concatenates the literals, silently
@@ -374,6 +396,16 @@ extern int cfgVSPPlacementK501;
 
 // See VSP_TRACE_WINDOW_ONLY in the names table. 0 (default) or 1.
 extern int cfgVSPTraceWindowOnly;
+
+// K510 in-picture mirror delivery; see the names table and default.cfg.
+extern int cfgMirrorDisplayChunk;	// 1..64, default 64
+extern int cfgMirrorIRQYield;		// default 1
+extern int cfgMirrorActiveAhead;	// default 1
+
+// K514 write grace window; see BA_WRITE_GRACE in the names table. Default 1.
+extern int cfgBAWriteGrace;
+extern int cfgMirrorBackPriority;	// K522, default 1
+extern int cfgIRQRingDetail;	// K520, default 0
 
 #define SCPU_CFG_DIAG_MINIMAL_DEFAULT 0
 

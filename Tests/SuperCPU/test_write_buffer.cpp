@@ -1223,3 +1223,91 @@ TEST( mirror_floor_change_rearms_elimination_for_the_exposed_range )
 	f.wb.flush();
 	CHECK_EQ( f.bus.m_Memory[ 0x01C0 ], (u8)0x11 );
 }
+
+// --- K510: beam-ahead delivery of active matrix/bitmap rows -----------------
+//
+// Inside the picture an active-region byte whose text row the beam has not yet
+// reached is delivered (the VIC fetches the new value this frame, as it would
+// after an immediate write on the real machine); a row the beam has passed
+// stays deferred to the border. aheadRow is the first row still ahead.
+
+TEST( writebuf_k510_active_rows_ahead_of_the_beam_are_delivered_in_the_picture )
+{
+	WBFixture f;
+	f.wb.setOptMode( SCPU_OPT_NONE );
+
+	// Matrix at $0400: row 2 (behind the beam), row 10 (ahead). Bitmap at
+	// $2000: row 1 (behind), row 20 (ahead). One cold byte for contrast.
+	f.poke( 0x0400 + 2 * 40, 0x11 );
+	f.poke( 0x0400 + 10 * 40 + 5, 0x22 );
+	f.poke( 0x2000 + 1 * 320 + 7, 0x33 );
+	f.poke( 0x2000 + 20 * 320, 0x44 );
+	f.poke( 0x5000, 0x55 );
+	CHECK_EQ( f.wb.pending(), 5u );
+
+	// The beam is in row 4: rows 5 and below are ahead.
+	f.wb.flushUpToPolicy( 64, false, 0x0400, 0x2000, true, 5 );
+	CHECK_EQ( f.bus.m_Memory[ 0x5000 ], 0x55 );				// cold, as before
+	CHECK_EQ( f.bus.m_Memory[ 0x0400 + 10 * 40 + 5 ], 0x22 );	// ahead: delivered
+	CHECK_EQ( f.bus.m_Memory[ 0x2000 + 20 * 320 ], 0x44 );		// ahead: delivered
+	CHECK( f.bus.m_Memory[ 0x0400 + 2 * 40 ] != 0x11 );			// behind: held
+	CHECK( f.bus.m_Memory[ 0x2000 + 1 * 320 + 7 ] != 0x33 );	// behind: held
+	CHECK_EQ( f.wb.pending(), 2u );
+
+	// The border drain (no display deferral at all) completes the rest.
+	f.wb.flushUpToPolicy( 64, false );
+	CHECK_EQ( f.bus.m_Memory[ 0x0400 + 2 * 40 ], 0x11 );
+	CHECK_EQ( f.bus.m_Memory[ 0x2000 + 1 * 320 + 7 ], 0x33 );
+	CHECK_EQ( f.wb.pending(), 0u );
+}
+
+TEST( writebuf_k510_default_ahead_row_keeps_every_active_byte_deferred )
+{
+	// The pre-K510 rule is the default argument, so every existing caller and
+	// MIRROR_ACTIVE_AHEAD 0 behave exactly as before.
+	WBFixture f;
+	f.wb.setOptMode( SCPU_OPT_NONE );
+	f.poke( 0x0400 + 24 * 40, 0x11 );
+	f.poke( 0x2000 + 24 * 320, 0x22 );
+	f.poke( 0x5000, 0x33 );
+	f.wb.flushUpToPolicy( 64, false, 0x0400, 0x2000, true );
+	CHECK_EQ( f.bus.m_Memory[ 0x5000 ], 0x33 );
+	CHECK( f.bus.m_Memory[ 0x0400 + 24 * 40 ] != 0x11 );
+	CHECK( f.bus.m_Memory[ 0x2000 + 24 * 320 ] != 0x22 );
+	CHECK_EQ( f.wb.pending(), 2u );
+}
+
+TEST( writebuf_k510_matrix_ring_tail_is_never_ahead_of_the_beam )
+{
+	// Bytes 1000..1023 of the matrix ring are not a text row; VSP can expose
+	// them, so they keep the border-only treatment even with aheadRow 0.
+	WBFixture f;
+	f.wb.setOptMode( SCPU_OPT_NONE );
+	f.poke( 0x0400 + 1000, 0x11 );
+	f.poke( 0x0400 + 1023, 0x22 );
+	f.poke( 0x0400, 0x33 );
+	f.wb.flushUpToPolicy( 64, false, 0x0400, 0xFFFFFFFF, true, 0 );
+	CHECK_EQ( f.bus.m_Memory[ 0x0400 ], 0x33 );
+	CHECK( f.bus.m_Memory[ 0x0400 + 1000 ] != 0x11 );
+	CHECK( f.bus.m_Memory[ 0x0400 + 1023 ] != 0x22 );
+	CHECK_EQ( f.wb.pending(), 2u );
+}
+
+TEST( writebuf_k510_no_progress_cache_is_keyed_on_the_ahead_row )
+{
+	// With only row 3 of the matrix pending and the beam past it, a scan makes
+	// no progress and is cached. The next frame starts with the beam above
+	// every row: aheadRow 0 is a different key, so the scan runs again and the
+	// byte goes out. A cache that ignored the row would hold it for ever.
+	WBFixture f;
+	f.wb.setOptMode( SCPU_OPT_NONE );
+	f.poke( 0x0400 + 3 * 40, 0x11 );
+	f.wb.flushUpToPolicy( 64, false, 0x0400, 0xFFFFFFFF, true, 10 );
+	CHECK_EQ( f.wb.pending(), 1u );
+	CHECK_EQ( f.wb.m_PolicyZeroProgressScans, 1u );
+	f.wb.flushUpToPolicy( 64, false, 0x0400, 0xFFFFFFFF, true, 10 );
+	CHECK_EQ( f.wb.m_PolicyNoProgressCacheHits, 1u );
+	f.wb.flushUpToPolicy( 64, false, 0x0400, 0xFFFFFFFF, true, 0 );
+	CHECK_EQ( f.bus.m_Memory[ 0x0400 + 3 * 40 ], 0x11 );
+	CHECK_EQ( f.wb.pending(), 0u );
+}

@@ -96,6 +96,10 @@
 #define _w65c816_addressing_h
 
 #include "w65c816.h"
+#ifdef SCPU_HOST_BUILD
+#include <stdio.h>
+#include <stdlib.h>
+#endif
 #include "../../SuperCPU/memory_map.h"
 
 // The fast-bus plumbing. See attachFastBus() in w65c816.h for why this exists.
@@ -139,7 +143,21 @@ inline void CW65C816::busInterrupts( bool &irq, bool &nmi )
 
 inline bool CW65C816::busFineTicks()
 {
-	return m_FastBus ? m_FastBus->fineTicksRequired() : false;
+	// K521: the maintained byte, not the nine-term predicate. The host build
+	// evaluates both and dies on the one unsafe disagreement (the predicate
+	// true, the byte clear), so a missed arming site is a test failure.
+#ifdef SCPU_HOST_BUILD
+	if ( !m_FastBus ) return false;
+	const bool full = m_FastBus->fineTicksRequired();
+	if ( full && !m_FastBus->fineTicksFlag() )
+	{
+		fprintf( stderr, "K521: fine-tick flag clear while the predicate is true\n" );
+		abort();
+	}
+	return full;
+#else
+	return m_FastBus ? m_FastBus->fineTicksFlag() : false;
+#endif
 }
 
 inline u32 CW65C816::busPreciseCycleAccess( u32 addr, bool write )

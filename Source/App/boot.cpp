@@ -58,6 +58,11 @@ public:
 // lowlevel_dma.h, which needs the whole GPIO header stack ahead of it.
 extern volatile u32 radBAWaitTimeouts;
 extern volatile u32 radPHIWaitTimeouts;
+// K514 write grace window (gpio_defs.cpp): the threshold this file sets from
+// BA_WRITE_GRACE and the detected PHI2 rate, and the two outcome counters.
+extern volatile u32 radBAWriteGraceTicks;
+extern volatile u32 radBAGraceWrites;
+extern volatile u32 radBAGraceDenied;
 
 // How many times those ceilings were NEWLY reached while the emulator was
 // running, and the first pair of values that did it. Latched here instead of
@@ -2325,6 +2330,15 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 	scpuLineDecimal( dst, capacity, length, s_BusWaitTimeoutFirstBA );
 	scpuLineChar( dst, capacity, length, '/' );
 	scpuLineDecimal( dst, capacity, length, s_BusWaitTimeoutFirstPHI );
+	// K514: writes let through the BA grace window / writes that found BA
+	// low outside it (and so waited, as every write did through K513) /
+	// the threshold in host ticks (0 = window off).
+	scpuLineText( dst, capacity, length, " bagrace=" );
+	scpuLineDecimal( dst, capacity, length, radBAGraceWrites );
+	scpuLineChar( dst, capacity, length, '/' );
+	scpuLineDecimal( dst, capacity, length, radBAGraceDenied );
+	scpuLineChar( dst, capacity, length, '/' );
+	scpuLineDecimal( dst, capacity, length, radBAWriteGraceTicks );
 	scpuLineText( dst, capacity, length, "\r\n" );
 	radCalibrateStampCost();
 	scpuLineText( dst, capacity, length, "busstage: stamp=" );
@@ -2359,6 +2373,242 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 	scpuLineDecimal64( dst, capacity, length,
 	                   superCPU.memory().m_SlowPacedCycles );
 	scpuLineText( dst, capacity, length, "\r\n" );
+
+	// K509: the TOTALS the peak line above cannot give. stops: is host cycles
+	// the guest spent stopped over the whole run, then per cause (a stop with
+	// several bits is charged to each, other= is bits==0), so total/frames is
+	// the mean stop per frame and flush+border/total says whether the mirror
+	// drain is the slowdown. delivered: is every byte the mirror put on the
+	// bus by path, and flips: is $D018 base changes with the mean and worst
+	// mirror backlog at the flip -- a double-buffered program's stale rows.
+	{
+		const CC64Memory &m = superCPU.memory();
+		const CWriteBuffer &w = superCPU.writeBuffer();
+		static const char *const causeNames[ 8 ] =
+			{ " flush=", " border=", " sweep=", " scrub=",
+			  " raster=", " matrixdiag=", " frameend=", " other=" };
+		scpuLineText( dst, capacity, length, "stops: frames=" );
+		scpuLineDecimal64( dst, capacity, length, superCPU.m_FramesRun );
+		scpuLineText( dst, capacity, length, " n=" );
+		scpuLineDecimal64( dst, capacity, length, m.m_GuestStops );
+		scpuLineText( dst, capacity, length, " total=" );
+		scpuLineDecimal64( dst, capacity, length, m.m_GuestStopTotalHost );
+		for ( u32 i = 0; i < 8; i++ )
+		{
+			scpuLineText( dst, capacity, length, causeNames[ i ] );
+			scpuLineDecimal64( dst, capacity, length,
+			                   m.m_GuestStopTotalByCause[ i ] );
+		}
+		scpuLineText( dst, capacity, length, "\r\n" );
+		scpuLineText( dst, capacity, length, "delivered: flushed=" );
+		scpuLineDecimal64( dst, capacity, length, w.m_BytesFlushed );
+		scpuLineText( dst, capacity, length, " swept=" );
+		scpuLineDecimal64( dst, capacity, length, w.m_BytesResynced );
+		scpuLineText( dst, capacity, length, " scrubbed=" );
+		scpuLineDecimal64( dst, capacity, length, w.m_DisplayScrubBytes );
+		scpuLineText( dst, capacity, length, " accepted=" );
+		scpuLineDecimal64( dst, capacity, length, w.m_WritesAccepted );
+		scpuLineText( dst, capacity, length, " pending=" );
+		scpuLineDecimal( dst, capacity, length, w.pending() );
+		scpuLineText( dst, capacity, length, " rdefer=" );
+		scpuLineDecimal64( dst, capacity, length, superCPU.m_RasterDeferred );
+		scpuLineText( dst, capacity, length, " irqyield=" );
+		scpuLineDecimal64( dst, capacity, length, superCPU.m_IRQYields );
+		scpuLineChar( dst, capacity, length, '/' );
+		scpuLineDecimal64( dst, capacity, length, superCPU.m_IRQYieldDetail[ 0 ] );
+		scpuLineChar( dst, capacity, length, '/' );
+		scpuLineDecimal64( dst, capacity, length, superCPU.m_IRQYieldDetail[ 1 ] );
+		scpuLineText( dst, capacity, length, " shrunk=" );
+		scpuLineDecimal64( dst, capacity, length, superCPU.m_IRQYieldDetail[ 2 ] );
+		scpuLineText( dst, capacity, length, "\r\n" );
+		scpuLineText( dst, capacity, length, "flips: n=" );
+		scpuLineDecimal64( dst, capacity, length, m.m_D018Flips );
+		scpuLineText( dst, capacity, length, " pending-sum=" );
+		scpuLineDecimal64( dst, capacity, length, m.m_D018FlipPendingSum );
+		scpuLineText( dst, capacity, length, " pending-max=" );
+		scpuLineDecimal( dst, capacity, length, m.m_D018FlipPendingMax );
+		scpuLineText( dst, capacity, length, " bankflips=" );
+		scpuLineDecimal64( dst, capacity, length, m.m_BankFlips );
+		scpuLineText( dst, capacity, length, " backprio=" );
+		scpuLineDecimal64( dst, capacity, length, m.m_BackPriorityBytes );
+		scpuLineText( dst, capacity, length, " splithold=" );
+		scpuLineDecimal( dst, capacity, length, m.m_D018SplitHold );
+		scpuLineChar( dst, capacity, length, '/' );
+		scpuLineDecimal( dst, capacity, length, m.m_BankSplitHold );
+		scpuLineText( dst, capacity, length, " rasteredges=" );
+		scpuLineDecimal( dst, capacity, length, m.m_RasterEdgesAttributed );
+		scpuLineChar( dst, capacity, length, '/' );
+		scpuLineDecimal( dst, capacity, length, m.m_RasterEdgesRefused );
+		scpuLineText( dst, capacity, length, "\r\n" );
+
+		// K512: DRAM CENSUS. Read the active VIC matrix and graphics back from
+		// real DRAM and compare with the shadow, byte for byte, with the guest
+		// stopped (the button press). Super Galaxy Rescue 64's title HUD shows,
+		// in every cell the game filled with a space, the glyph of that cell's
+		// own address low byte -- while the shadow holds spaces and the host
+		// delivers them. This says what real DRAM holds there and whether the
+		// pattern is the address (addrlow=), without depending on the
+		// Mario-keyed matrix diagnostic. A dirty byte legitimately differs and
+		// is excluded from mismatch=. Up to 16 samples a region: off:exp/phy.
+		if ( superCPU.hostBus() )
+		{
+			IC64Bus *bus = superCPU.hostBus();
+			const u8 *ram = m.ramShadow();
+			struct Region { const char *name; u32 base; u32 len; };
+			u32 gbase = m.activeBitmapBase(), glen = 8000;
+			if ( gbase >= 0x10000 ) { gbase = m.activeCharsetBase(); glen = 2048; }
+			const Region regions[ 2 ] =
+				{ { "matrix", m.activeVICScreenBase(), 1024 }, { "graphics", gbase, glen } };
+			for ( u32 r = 0; r < 2; r++ )
+			{
+				const Region &reg = regions[ r ];
+				scpuLineText( dst, capacity, length, "dram census " );
+				scpuLineText( dst, capacity, length, reg.name );
+				if ( reg.base >= 0x10000 || reg.base + reg.len > 0x10000 )
+				{
+					scpuLineText( dst, capacity, length, ": no base\r\n" );
+					continue;
+				}
+				u32 mismatch = 0, addrLow = 0, dirty = 0, sampled = 0;
+				u16 sampleOff[ 16 ]; u8 sampleExp[ 16 ], samplePhy[ 16 ];
+				for ( u32 i = 0; i < reg.len; i++ )
+				{
+					const u16 a = (u16)( reg.base + i );
+					const u8 expected = w.deliverValue( a, ram[ a ] );
+					const u8 physical = bus->readRAM( a );
+					if ( physical == expected ) continue;
+					// K513: every pending byte is excluded and counted, however
+					// many there are; only the stored samples are capped.
+					if ( w.pendingInRange( a, 1 ) ) { dirty++; continue; }
+					mismatch++;
+					if ( physical == (u8)a ) addrLow++;
+					if ( sampled < 16 )
+					{
+						sampleOff[ sampled ] = (u16)i;
+						sampleExp[ sampled ] = expected;
+						samplePhy[ sampled ] = physical;
+						sampled++;
+					}
+				}
+				scpuLineText( dst, capacity, length, ": base=$" );
+				scpuLineHexByte( dst, capacity, length, (u8)( reg.base >> 8 ) );
+				scpuLineHexByte( dst, capacity, length, (u8)reg.base );
+				scpuLineText( dst, capacity, length, " len=" );
+				scpuLineDecimal( dst, capacity, length, reg.len );
+				scpuLineText( dst, capacity, length, " mismatch=" );
+				scpuLineDecimal( dst, capacity, length, mismatch );
+				scpuLineText( dst, capacity, length, " addrlow=" );
+				scpuLineDecimal( dst, capacity, length, addrLow );
+				scpuLineText( dst, capacity, length, " dirty-skipped=" );
+				scpuLineDecimal( dst, capacity, length, dirty );
+				scpuLineText( dst, capacity, length, " samples:" );
+				for ( u32 i = 0; i < sampled; i++ )
+				{
+					scpuLineChar( dst, capacity, length, ' ' );
+					scpuLineDecimal( dst, capacity, length, sampleOff[ i ] );
+					scpuLineChar( dst, capacity, length, ':' );
+					scpuLineHexByte( dst, capacity, length, sampleExp[ i ] );
+					scpuLineChar( dst, capacity, length, '/' );
+					scpuLineHexByte( dst, capacity, length, samplePhy[ i ] );
+				}
+				scpuLineText( dst, capacity, length, "\r\n" );
+			}
+		}
+
+		// K513: the IRQ event ring and the edge-to-taken latency histogram.
+		// See CC64Memory::IRQEvent. Tokens, oldest first: E (edge), T (taken),
+		// Vxx/Wxx/Axx/Mxx ($D011/$D012/$D019/$D01A write, value), each with
+		// +<host delta>/<guest delta> in C64 cycles from the previous token; an
+		// E also carries g<gap> (real time since the previous pin sample) and
+		// s<len>:<cause bits> for the stop that closed most recently. A line
+		// is 65 cycles (NTSC) or 63 (PAL).
+		{
+			const u32 perC64 = m.irqEvPerC64();
+			scpuLineText( dst, capacity, length,
+			              "irqlat c64cyc <8,<16,<32,<64,<128,<256,<512,512+:" );
+			for ( u32 b = 0; b < 8; b++ )
+			{
+				scpuLineChar( dst, capacity, length, ' ' );
+				scpuLineDecimal( dst, capacity, length, m.m_IRQLatHist[ b ] );
+			}
+			scpuLineText( dst, capacity, length, " perc64=" );
+			scpuLineDecimal( dst, capacity, length, perC64 );
+			// K517: raster latch repairs asserted / acks examined with the
+			// compare 1..7 lines ahead of the edge.
+			scpuLineText( dst, capacity, length, " irqrepair=" );
+			scpuLineDecimal( dst, capacity, length, m.m_IRQRepairs );
+			scpuLineChar( dst, capacity, length, '/' );
+			scpuLineDecimal( dst, capacity, length, m.m_IRQRepairCandidates );
+			scpuLineChar( dst, capacity, length, '/' );
+			scpuLineDecimal( dst, capacity, length, m.m_IRQRepairConfirmed );
+			scpuLineText( dst, capacity, length, " hunts=" );
+			scpuLineDecimal( dst, capacity, length, m.m_IRQHuntsArmed );
+			// K518: raster chain losses detected at a late edge (run-wide).
+			scpuLineText( dst, capacity, length, " irqloss=" );
+			scpuLineDecimal( dst, capacity, length, m.m_IRQChainLosses );
+			scpuLineText( dst, capacity, length, "\r\n" );
+			// K518: the live ring, and the ring as it stood at the first
+			// detected chain loss (its last token is that loss's L).
+			const u32 ring = CC64Memory::SCPU_IRQEV_RING;
+			auto printRing = [&]( const CC64Memory::IRQEvent *ev, u32 head,
+			                      const char *label )
+			{
+				const u32 n = head < ring ? head : ring;
+				u64 prevHost = 0;
+				u32 prevCore = 0;
+				scpuLineText( dst, capacity, length, label );
+				for ( u32 i = 0; i < n; i++ )
+				{
+					const CC64Memory::IRQEvent &e = ev[ ( head - n + i ) % ring ];
+					if ( i && ( i % 12 ) == 0 )
+					{
+						scpuLineText( dst, capacity, length, "\r\n" );
+						scpuLineText( dst, capacity, length, label );
+					}
+					scpuLineChar( dst, capacity, length, ' ' );
+					// K517/K518: B<addr low> = physical VIC write about to issue,
+					// R<compare low> = latch repair asserted, L<compare low> =
+					// chain loss detected, P<value> = $D021 write returned,
+					// D<cycles> = repair declined, ack judged that short of the
+					// compare line.
+					// K519: C<raster low> = repair decided by a physical raster
+					// read inside the uncertainty band; D FE = that read said
+					// the beam had not reached the compare line.
+					static const char kinds[ 12 ] =
+						{ 'E', 'T', 'W', 'A', 'M', 'V', 'B', 'R', 'L', 'P', 'D', 'C' };
+					scpuLineChar( dst, capacity, length,
+					              e.kind < 12 ? kinds[ e.kind ] : '?' );
+					if ( e.kind >= 2 )
+						scpuLineHexByte( dst, capacity, length, e.value );
+					scpuLineChar( dst, capacity, length, '+' );
+					const u64 dh = ( i && e.host >= prevHost ) ? e.host - prevHost : 0;
+					scpuLineDecimal64( dst, capacity, length, perC64 ? dh / perC64 : dh );
+					scpuLineChar( dst, capacity, length, '/' );
+					scpuLineDecimal( dst, capacity, length,
+					                 i ? (u32)( e.core - prevCore ) / 20u : 0u );
+					if ( e.kind == 0 )
+					{
+						scpuLineChar( dst, capacity, length, 'g' );
+						scpuLineDecimal( dst, capacity, length, perC64 ? e.gap / perC64 : e.gap );
+						if ( e.stopHost )
+						{
+							scpuLineChar( dst, capacity, length, 's' );
+							scpuLineDecimal( dst, capacity, length,
+							                 perC64 ? e.stopHost / perC64 : e.stopHost );
+							scpuLineChar( dst, capacity, length, ':' );
+							scpuLineHexByte( dst, capacity, length, e.stopCauses );
+						}
+					}
+					prevHost = e.host;
+					prevCore = e.core;
+				}
+				scpuLineText( dst, capacity, length, "\r\n" );
+			};
+			printRing( m.m_IRQEv, m.m_IRQEvHead, "irqev:" );
+			if ( m.m_IRQEvFrozenValid )
+				printRing( m.m_IRQEvFrozen, m.m_IRQEvFrozenHead, "irqev-loss:" );
+		}
+	}
 
 	// The emulated BA stall, as a population that can be divided: events are
 	// freezes and cycles are what the guest was charged for them, so
@@ -3679,6 +3929,17 @@ void scpuBootRun( CLogger *logger )
 	superCPU.setVectorReroute( cfgVectorReroute != 0 );
 	superCPU.setIOStretch( cfgIOStretch != 0 );
 	superCPU.setMirrorStretch( cfgMirrorStretch != 0 );
+	// K510 in-picture delivery: burst size, the /IRQ yield and beam-ahead
+	// delivery of active matrix/bitmap rows. See supercpu.h.
+	superCPU.setMirrorDisplayChunk( (u32)cfgMirrorDisplayChunk );
+	superCPU.setMirrorIRQYield( cfgMirrorIRQYield != 0 );
+	superCPU.setMirrorActiveAhead( cfgMirrorActiveAhead != 0 );
+	superCPU.memory().m_BackPriorityEnable = ( cfgMirrorBackPriority != 0 );	// K522
+	logger->Write( "SCPU", LogNotice,
+	               "mirror in-picture: chunk=%d irq-yield=%s active-ahead=%s",
+	               cfgMirrorDisplayChunk,
+	               cfgMirrorIRQYield ? "on" : "off",
+	               cfgMirrorActiveAhead ? "on" : "off" );
 	// The VIC freezing the emulated CPU on a badline. Mode 0 is the K451
 	// behaviour, in which Mario's IRQ stabiliser sled cannot absorb a steal
 	// and the machine eventually hangs at $0849 with S destroyed.
@@ -3854,6 +4115,23 @@ void scpuBootRun( CLogger *logger )
 		               "PHI2: %s %u Hz assumed, %u Hz measured",
 		               sig.video == VIDEO_PAL ? "PAL" : "NTSC",
 		               (unsigned)assumed, (unsigned)measured );
+	}
+	// K514 write grace window: 2.75 C64 cycles of the detected standard, in
+	// host ticks. See HANDLE_BUS_AVAILABLE in Bus/RAD/lowlevel_dma.h for the
+	// bounds: a cycle-14 write checks BA 2.24 cycles after the fall, a
+	// cycle-15 write 3.24 after it, and the pin lags the VIC by at most 0.2,
+	// so anything in (2.24, 3.04) is correct; 2.75 (K515, was 2.6) leaves
+	// 0.29 on the unsafe side and 0.5 of slack for a reference stamped half a
+	// cycle before the fall. Set here, after the standard is known, so PAL
+	// and NTSC get the same cycles.
+	{
+		const u32 perC64 = SCPU_ARM_CLOCK_HZ / c64CpuHz( sig.video );
+		radBAWriteGraceTicks = cfgBAWriteGrace ? ( perC64 * 275u ) / 100u : 0;
+		scpuIRQRingDetail = ( cfgIRQRingDetail == 1 );	// K520
+		logger->Write( "SCPU", LogNotice,
+		               "BA write grace: %s (%u host ticks = 2.75 cycles of %u)",
+		               cfgBAWriteGrace ? "on" : "off",
+		               (unsigned)radBAWriteGraceTicks, (unsigned)perC64 );
 	}
 	if ( s_HDMIDisplay )
 		s_HDMIDisplay->setVideoTiming( c64CyclesPerLine( sig.video ),

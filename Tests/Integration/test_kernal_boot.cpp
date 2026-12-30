@@ -2594,6 +2594,9 @@ TEST( integration_visible_drain_defers_screen_but_not_cold_traffic )
 	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
 	scpu.writeBuffer().setOptMode( SCPU_OPT_NONE );
 	scpu.setMirrorDisplayBudget( 256 );
+	// This test is the border-only rule (MIRROR_ACTIVE_AHEAD 0). The K510
+	// default delivers rows ahead of the beam and has its own test below.
+	scpu.setMirrorActiveAhead( false );
 
 	// Put the active matrix at the FIFO head, as a scrolling screen does, then
 	// queue unrelated VIC-visible RAM behind it.
@@ -2799,6 +2802,7 @@ TEST( integration_bitmap_drain_is_hidden_and_prioritized )
 	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
 	scpu.writeBuffer().setOptMode( SCPU_OPT_NONE );
 	scpu.setMirrorDisplayBudget( 256 );
+	scpu.setMirrorActiveAhead( false );	// the border-only rule, as above
 
 	// Bank 2, bitmap at $A000. Queue bitmap bytes first and unrelated cold RAM
 	// behind them to prove the visible drain skips the entire 8K display span.
@@ -2826,6 +2830,274 @@ TEST( integration_bitmap_drain_is_hidden_and_prioritized )
 	CHECK_EQ( bus.m_Memory[ 0xA000 ], (u8)0x5A );
 	CHECK_EQ( bus.m_Memory[ 0xBF3F ], (u8)( 7999 ^ 0x5A ) );
 	CHECK( !scpu.writeBuffer().hasPendingInRange( 0xA000, 8000 ) );
+}
+
+TEST( integration_k510_visible_drain_delivers_active_rows_ahead_of_the_beam )
+{
+	// THE K510 DEFAULT. Super Galaxy Rescue 64 flushes its frame top to bottom
+	// and, with its render straddling frames, the tail of that flush arrived
+	// after the flip: those bytes were then ACTIVE and the pre-K510 rule held
+	// them until line 211, so the bottom rows showed the previous frame. Now an
+	// active byte whose row the beam has not reached goes out inside the
+	// picture -- what the VIC would have fetched after an immediate write on
+	// the real machine -- and rows already passed still wait for the border.
+	struct FixedRasterBus : CHostBus
+	{
+		u16 line = 100;
+		u32 maxBurst = 0;
+		u16 rasterLine() override { return line; }
+		void writeBurst( const C64BusWrite *writes, u32 count ) override
+		{
+			if ( count > maxBurst ) maxBurst = count;
+			CHostBus::writeBurst( writes, count );
+		}
+	} bus;
+
+	CSuperCPU scpu;
+	u8 basic[ C64_BASIC_SIZE ];
+	u8 kernal[ C64_KERNAL_SIZE ];
+	std::memset( basic, 0xEA, sizeof basic );
+	std::memset( kernal, 0xEA, sizeof kernal );
+	kernal[ 0 ] = 0x4C;
+	kernal[ 1 ] = 0x00;
+	kernal[ 2 ] = 0xE0;
+	kernal[ 0x1FFC ] = 0x00;
+	kernal[ 0x1FFD ] = 0xE0;
+	scpu.setBasicROM( basic );
+	scpu.setKernalROM( kernal );
+	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
+	scpu.writeBuffer().setOptMode( SCPU_OPT_NONE );
+	scpu.setMirrorDisplayBudget( 256 );
+	CHECK( scpu.m_MirrorActiveAhead );			// the default
+	CHECK_EQ( scpu.m_MirrorDisplayChunk, 64u );	// the default in-picture burst
+
+	// Every ordinary matrix byte dirty, plus one cold byte behind them.
+	const u32 queuedMatrixBytes = SCPU_VIC_MATRIX_BYTES - 8u;
+	for ( u32 i = 0; i < queuedMatrixBytes; i++ )
+		scpu.memory().write8( (u16)( 0x0400 + i ), (u8)( i ^ 0xA5 ) );
+	scpu.memory().write8( 0x2000, 0x5A );
+
+	// Beam held at line 100, inside row 6 (lines 99..106). With two lines of
+	// margin the first row still ahead is 7. 256 is 16 bytes an opportunity,
+	// 2KB a frame: rows 7..24 (720 bytes) and the cold byte all fit.
+	scpu.runFrame();
+	CHECK_EQ( bus.m_Memory[ 0x2000 ], 0x5A );
+	CHECK_EQ( bus.m_Memory[ 0x0400 + 7 * 40 ], (u8)( ( 7 * 40 ) ^ 0xA5 ) );
+	CHECK_EQ( bus.m_Memory[ 0x0400 + 24 * 40 + 31 ], (u8)( ( 24 * 40 + 31 ) ^ 0xA5 ) );
+	CHECK( bus.m_Memory[ 0x0400 ] != (u8)0xA5 );							// row 0 held
+	CHECK( bus.m_Memory[ 0x0400 + 6 * 40 + 39 ] != (u8)( ( 6 * 40 + 39 ) ^ 0xA5 ) );	// row 6 held
+	CHECK( bus.m_Memory[ 0x07E8 ] != (u8)( 1000 ^ 0xA5 ) );				// ring tail held
+	CHECK_EQ( scpu.writeBuffer().pendingInRange( 0x0400, 7 * 40 ), 7u * 40u );
+	CHECK_EQ( scpu.writeBuffer().pendingInRange( 0x0400 + 7 * 40, 18 * 40 ), 0u );
+	// K511: the active rows ahead of the beam take the dedicated matrix
+	// allowance, in bursts of the in-picture chunk (64), not the 16-byte
+	// general ration this budget gives cold traffic.
+	CHECK_EQ( bus.maxBurst, 64u );
+
+	// The border completes rows 0..6 and the tail, in 64-byte bursts as before.
+	bus.line = 251;
+	bus.resetStats();
+	bus.maxBurst = 0;
+	scpu.runFrame();
+	CHECK_EQ( bus.m_Memory[ 0x0400 ], (u8)0xA5 );
+	CHECK_EQ( bus.m_Memory[ 0x07F7 ], (u8)( 1015 ^ 0xA5 ) );
+	CHECK( !scpu.writeBuffer().hasPendingInRange( 0x0400, SCPU_VIC_MATRIX_BYTES ) );
+	CHECK_EQ( bus.maxBurst, 64u );
+}
+
+TEST( integration_k511_imminent_raster_compare_shrinks_and_yields_in_picture )
+{
+	// K511. The K510 card round showed Super Galaxy Rescue 64's raster chain
+	// (one IRQ per sky-gradient step, one or two lines apart) taking 44-50 ms
+	// a pass instead of 20: a 64-byte burst is a line and a half, and a
+	// handler that starts inside one sets its next compare after the beam has
+	// passed it, so the whole chain waits a frame. Now a burst never straddles
+	// an imminent compare: with the compare N lines away it is shrunk to
+	// (N-1)*SCPU_MIRROR_BYTES_PER_LINE, and with the compare on this or the
+	// next line the opportunity is yielded. The rule does NOT need the guest's
+	// I flag clear -- the guest sitting with I set is usually the handler
+	// itself, about to set the next compare -- and when the consecutive-yield
+	// bound expires the forced burst is half a line, not a line and a half.
+	struct FixedRasterBus : CHostBus
+	{
+		u16 line = 100;
+		u32 maxBurst = 0;
+		u16 rasterLine() override { return line; }
+		void writeBurst( const C64BusWrite *writes, u32 count ) override
+		{
+			if ( count > maxBurst ) maxBurst = count;
+			CHostBus::writeBurst( writes, count );
+		}
+	} bus;
+
+	CSuperCPU scpu;
+	u8 basic[ C64_BASIC_SIZE ];
+	u8 kernal[ C64_KERNAL_SIZE ];
+	std::memset( basic, 0xEA, sizeof basic );
+	std::memset( kernal, 0xEA, sizeof kernal );
+	kernal[ 0 ] = 0x4C;
+	kernal[ 1 ] = 0x00;
+	kernal[ 2 ] = 0xE0;
+	kernal[ 0x1FFC ] = 0x00;
+	kernal[ 0x1FFD ] = 0xE0;
+	scpu.setBasicROM( basic );
+	scpu.setKernalROM( kernal );
+	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
+	scpu.writeBuffer().setOptMode( SCPU_OPT_NONE );
+	scpu.setMirrorDisplayBudget( 1024 );		// 64 bytes an opportunity
+	CHECK( scpu.m_MirrorIRQYield );				// the default
+	// The guest never executes CLI: I stays set from reset.
+	CHECK( !scpu.cpu()->irqEnabled() );
+
+	auto queueCold = [&]( u8 salt )
+	{
+		for ( u32 i = 0; i < 3000; i++ )
+			scpu.memory().write8( (u16)( 0x2000 + i ), (u8)( i ^ salt ) );
+	};
+
+	// Raster IRQ enabled, compare four lines below the beam: a 64-byte burst
+	// fits in the three clear lines, nothing changes.
+	scpu.memory().write8( 0xD01A, 0x01 );
+	scpu.memory().write8( 0xD012, 104 );
+	queueCold( 0x11 );
+	scpu.runFrame();
+	CHECK_EQ( bus.maxBurst, 64u );
+	CHECK_EQ( scpu.m_IRQYields, 0ull );
+	CHECK_EQ( scpu.m_IRQYieldDetail[ 2 ], 0ull );
+	CHECK_EQ( scpu.writeBuffer().pending(), 0u );
+
+	// Compare two lines below: one clear line, so the burst shrinks to what a
+	// line carries.
+	scpu.memory().write8( 0xD012, 102 );
+	queueCold( 0x22 );
+	bus.maxBurst = 0;
+	scpu.runFrame();
+	CHECK_EQ( bus.maxBurst, (u32)SCPU_MIRROR_BYTES_PER_LINE );
+	CHECK( scpu.m_IRQYieldDetail[ 2 ] > 0 );
+	CHECK_EQ( scpu.m_IRQYields, 0ull );
+
+	// Compare on the next line: the opportunity is yielded, with I set, up to
+	// the bound; after it the ration still goes out, but as ONE quarter-line
+	// burst per opportunity (K515). Through K514 the forced burst repeated
+	// inside the opportunity until the ration was spent -- the K514 card ring
+	// showed 84-cycle stops straddling the raster edge -- so this frame used
+	// to drain all 3000 bytes. Now it makes bounded progress: a handler that
+	// lands behind one forced burst is about 11 cycles late, never a line.
+	// (This bus never moves the beam, so the cycle-accurate edge clock is
+	// unavailable here and the line-granular rule is what is under test.)
+	scpu.memory().write8( 0xD012, 101 );
+	queueCold( 0x33 );
+	bus.maxBurst = 0;
+	scpu.runFrame();
+	CHECK_EQ( scpu.m_IRQYields, (u64)SCPU_MIRROR_IRQ_YIELD_LIMIT );
+	CHECK_EQ( scpu.m_IRQYieldDetail[ 1 ], (u64)SCPU_MIRROR_IRQ_YIELD_LIMIT );
+	CHECK_EQ( scpu.m_IRQYieldDetail[ 0 ], 0ull );	// never 'asserted': I is set
+	CHECK_EQ( bus.maxBurst, (u32)( SCPU_MIRROR_BYTES_PER_LINE / 4 ) );
+	const u32 stuckPending = scpu.writeBuffer().pending();
+	CHECK( stuckPending < 3000u );					// progress all the same
+	CHECK( stuckPending > 0u );						// but never the whole ration
+	CHECK_EQ( ( 3000u - stuckPending ) % ( SCPU_MIRROR_BYTES_PER_LINE / 4 ), 0u );
+	// Drain the remainder with the compare moved away so the next stage
+	// starts from an empty queue, as it did before.
+	scpu.memory().write8( 0xD012, 110 );
+	while ( scpu.writeBuffer().pending() ) scpu.runFrame();
+
+	// Raster interrupts off: the compare means nothing and the drain is the
+	// plain K510 one again.
+	scpu.memory().write8( 0xD01A, 0x00 );
+	queueCold( 0x44 );
+	const u64 yieldsBefore = scpu.m_IRQYields;
+	bus.maxBurst = 0;
+	scpu.runFrame();
+	CHECK_EQ( bus.maxBurst, 64u );
+	CHECK_EQ( scpu.m_IRQYields, yieldsBefore );
+	CHECK_EQ( scpu.writeBuffer().pending(), 0u );
+}
+
+TEST( integration_k511_deep_queue_drains_in_the_border_at_turbo_only )
+{
+	// K511. A 20 MHz double-buffered game flushes 1500-2700 changed bytes
+	// late in the picture and flips at the top of the next; the border's
+	// 64-byte-an-opportunity cold ration carries ~2700 bytes, so the flip
+	// arrived still owing hundreds of them (model: 35170 bytes over 44 flips
+	// in the flight). A deep queue in turbo may now take 512 an opportunity in
+	// the border -- the same bytes, the same stop time, the only invisible
+	// placement. At 1 MHz, and with the lever off, the ration is the old 64.
+	struct ClockBus : CHostBus
+	{
+		u64 borderBytes = 0, pictureBytes = 0;
+		void writeBurst( const C64BusWrite *writes, u32 count ) override
+		{
+			const u16 line = CHostBus::rasterLine();
+			if ( c64RasterIsSafeForBulkTransfer( m_Signals.video, line ) )
+				borderBytes += count;
+			else
+				pictureBytes += count;
+			CHostBus::writeBurst( writes, count );
+		}
+	} bus;
+
+	CSuperCPU scpu;
+	u8 basic[ C64_BASIC_SIZE ];
+	u8 kernal[ C64_KERNAL_SIZE ];
+	std::memset( basic, 0xEA, sizeof basic );
+	std::memset( kernal, 0xEA, sizeof kernal );
+	kernal[ 0 ] = 0x4C;
+	kernal[ 1 ] = 0x00;
+	kernal[ 2 ] = 0xE0;
+	kernal[ 0x1FFC ] = 0x00;
+	kernal[ 0x1FFD ] = 0xE0;
+	scpu.setBasicROM( basic );
+	scpu.setKernalROM( kernal );
+	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
+	scpu.writeBuffer().setOptMode( SCPU_OPT_NONE );
+	CHECK_EQ( scpu.currentClockHz(), (u32)SCPU_TURBO_HZ );
+	CHECK( scpu.m_MirrorDeepBorder );			// the default
+
+	// The beam runs on emulated time, offset so each frame starts at line 251.
+	struct Clock { CC64Memory *mem; u64 offset; static u64 now( void *c ) { Clock *k = (Clock *)c; return k->mem->emuNow() + k->offset; } } clock;
+	clock.mem = &scpu.memory();
+	const u64 frame = 63ull * 312ull;
+	auto startAt251 = [&]()
+	{
+		clock.offset = ( 251ull * 63ull + frame - ( clock.mem->emuNow() % frame ) ) % frame;
+		bus.setRasterClock( Clock::now, &clock );
+		CHECK_EQ( bus.rasterLine(), 251 );
+	};
+	auto queueCold = [&]( u8 salt )
+	{
+		for ( u32 i = 0; i < 4000; i++ )
+			scpu.memory().write8( (u16)( 0x2000 + i ), (u8)( i ^ salt ) );
+	};
+
+	// Turbo, deep queue: everything goes out before the beam reaches line 51.
+	startAt251();
+	queueCold( 0x11 );
+	scpu.runFrame();
+	CHECK_EQ( bus.borderBytes, 4000ull );
+	CHECK_EQ( bus.pictureBytes, 0ull );
+	CHECK_EQ( scpu.writeBuffer().pending(), 0u );
+
+	// Same queue with the lever off: the border carries at most its 46
+	// opportunities of 64, the rest spills into the picture.
+	scpu.setMirrorDeepBorder( false );
+	bus.borderBytes = bus.pictureBytes = 0;
+	startAt251();
+	queueCold( 0x22 );
+	scpu.runFrame();
+	CHECK( bus.borderBytes <= 46ull * 64ull );
+	CHECK( bus.pictureBytes > 0 );
+
+	// Lever on but the guest at 1 MHz: the old ration, untouched.
+	scpu.setMirrorDeepBorder( true );
+	scpu.registers().setSpeedSwitchAllowsTurbo( false );
+	CHECK_EQ( scpu.currentClockHz(), (u32)SCPU_NORMAL_HZ );
+	bus.borderBytes = bus.pictureBytes = 0;
+	startAt251();
+	queueCold( 0x33 );
+	scpu.runFrame();
+	CHECK( bus.borderBytes <= 46ull * 64ull );
+	CHECK( bus.pictureBytes > 0 );
 }
 
 TEST( integration_display_drain_avoids_sprite_fetch_lines )
@@ -2874,4 +3146,44 @@ TEST( integration_display_drain_avoids_sprite_fetch_lines )
 	bus.line = 180;
 	scpu.runFrame();
 	CHECK( bus.m_BurstWrites > 0 );
+}
+
+// K525: Metal Dust starts CIA2 timer A free-running and reads $DD04 as a
+// random number, with every CIA2 interrupt source masked. The armed deadline
+// used to demand fine ticks for as long as the timer ran -- the whole game.
+// Only a timer whose underflow this model can turn into an NMI needs them.
+TEST( integration_masked_cia2_timer_does_not_force_fine_ticks )
+{
+	CHostBus bus;
+	CSuperCPU scpu;
+	u8 basic[ C64_BASIC_SIZE ] = {};
+	u8 kernal[ C64_KERNAL_SIZE ] = {};
+	kernal[ 0x1FFC ] = 0x00;
+	kernal[ 0x1FFD ] = 0xE0;
+	scpu.setBasicROM( basic );
+	scpu.setKernalROM( kernal );
+	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
+	CC64Memory &m = scpu.memory();
+	m.setPacing( 0, 20000000 );
+	m.write8( 0xDD0D, 0x7F );		// mask every CIA2 source
+	m.tickFast( 4 );
+	CHECK( !m.fineTicksRequired() );
+
+	m.write8( 0xDD04, 0xFF );
+	m.write8( 0xDD05, 0xFF );
+	m.write8( 0xDD0E, 0x01 );		// start, continuous
+	CHECK( m.fineTicksRequired() );	// the arm itself is instruction-exact
+	m.tickFast( 4 );
+	CHECK( m.m_CIA2NMIDeadline != 0 );
+	CHECK( !m.fineTicksRequired() );	// running, masked: batches are fine
+	CHECK( !m.fineTicksFlag() );
+
+	m.write8( 0xDD0D, 0x81 );		// enable the timer A NMI
+	CHECK( m.fineTicksRequired() );
+	CHECK( m.fineTicksFlag() );
+
+	m.write8( 0xDD0D, 0x01 );		// and mask it again
+	m.tickFast( 4 );
+	CHECK( !m.fineTicksRequired() );
+	CHECK( !m.fineTicksFlag() );
 }

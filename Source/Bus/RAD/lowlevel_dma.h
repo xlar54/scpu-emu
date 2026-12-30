@@ -167,6 +167,18 @@ extern volatile u32 radPHIWaitTimeouts;
 extern volatile u32 radBASpinsLastRead;
 extern volatile u32 radBASpinsLastWrite;
 
+// K514 write grace window; definitions and the rule in gpio_defs.cpp.
+extern volatile u64 radBALastHighHost;
+extern volatile u32 radBAWriteGraceTicks;
+extern volatile u32 radBAGraceWrites;
+extern volatile u32 radBAGraceDenied;
+
+// Stamp "BA was high now". One MRS; the asm needs a register output, hence
+// the temporary. Used by every GPIO sample that sees BA high so the write
+// grace below always has the freshest possible reference.
+#define RAD_STAMP_BA_HIGH { u64 baHigh__; READ_CYCLE_COUNTER( baHigh__ ); \
+	radBALastHighHost = baHigh__; }
+
 #define HANDLE_BUS_AVAILABLE_READ \
 	/* Cleared on EVERY read, including the BA-high path that never enters	\
 	   the spin below, or the publication would be a stale count from an	\
@@ -186,23 +198,57 @@ extern volatile u32 radBASpinsLastWrite;
 		} while ( !(g2 & bBA) && ++baSpins__ < RAD_BA_WAIT_LIMIT );	\
 		if ( baSpins__ >= RAD_BA_WAIT_LIMIT ) radBAWaitTimeouts++;	\
 		radBASpinsLastRead = baSpins__;				\
-	}
+	}														\
+	/* Reads never use the grace (a 6510 read waits for BA), but a read	\
+	   that saw BA high is the freshest reference the next write can have. */\
+	if ( g2 & bBA ) RAD_STAMP_BA_HIGH
 
 
+// THE WRITE GRACE WINDOW (K514). A 6510 does not stop the instant BA falls:
+// it keeps the bus for up to three more cycles provided they are writes, and
+// only halts at the first read. On a badline BA falls at cycle 12 and AEC
+// takes the bus at cycle 15, so a 6510 write in cycles 12, 13 or 14 completes;
+// the same three cycles precede each sprite's s-accesses. Through K513 this
+// primitive stalled EVERY write it found BA low for, which made a raster
+// handler's first VIC write late by 43 cycles whenever it was issued one
+// cycle after the badline BA fell -- and then its $D019 ack landed on the next
+// line and cleared the raster latch that had just been set for it (Galaxy
+// Rescue's gradient chain lost one step per frame; K513 ring).
+//
+// THE RULE IS PHYSICAL, NOT MODELLED: BA was seen high (by any GPIO sample)
+// less than radBAWriteGraceTicks ago, therefore it fell less than that long
+// ago, therefore this is at most cycle (fall + 2) and AEC is still ours. A
+// stale reference only ever DENIES (it makes the fall look older than it is),
+// so a sampling gap degrades to the K513 stall, never to a write under AEC.
+// The threshold is set in boot.cpp at 2.75 C64 cycles: a cycle-14 write
+// checks BA 0.24 cycles into its cycle, 2.24 after the fall; a cycle-15 write
+// checks 3.24 after it, and the pin lags the VIC by at most
+// TIMING_BA_SIGNAL_AVAIL (0.2 cycle), so (2.24, 3.04) is the correct range.
+// The reference is usually the write's own BUS_RESYNC (rad_lowlevel.h), which
+// stamps the cycle start whenever the previous cycle had BA high.
 #define HANDLE_BUS_AVAILABLE \
 	WAIT_UP_TO_CYCLE( busTiming.TIMING_READ_BA_WRITING );			\
 	/* g2 came from the phase wait and may predate BA becoming valid. */	\
 	g2 = read32( ARM_GPIO_GPLEV0 );							\
-	{ u32 baSpins__ = 0;									\
-	while ( !( g2 & bBA ) && baSpins__++ < RAD_BA_WAIT_LIMIT ) {		\
-		WAIT_FOR_CPU_HALFCYCLE								\
-		WAIT_FOR_VIC_HALFCYCLE								\
-		RESTART_CYCLE_COUNTER								\
-		WAIT_UP_TO_CYCLE( busTiming.TIMING_READ_BA_WRITING );		\
-		g2 = read32( ARM_GPIO_GPLEV0 ); }						\
-	if ( baSpins__ >= RAD_BA_WAIT_LIMIT ) radBAWaitTimeouts++;		\
+	{ u32 baSpins__ = 0; bool baGrace__ = false;				\
+	if ( g2 & bBA ) { RAD_STAMP_BA_HIGH }						\
+	else if ( radBAWriteGraceTicks ) {							\
+		u64 baNow__; READ_CYCLE_COUNTER( baNow__ );					\
+		if ( baNow__ - radBALastHighHost < radBAWriteGraceTicks ) {	\
+			radBAGraceWrites++; baGrace__ = true; }					\
+		else radBAGraceDenied++; }									\
+	if ( !baGrace__ ) {											\
+		while ( !( g2 & bBA ) && baSpins__++ < RAD_BA_WAIT_LIMIT ) {	\
+			WAIT_FOR_CPU_HALFCYCLE								\
+			WAIT_FOR_VIC_HALFCYCLE								\
+			RESTART_CYCLE_COUNTER								\
+			WAIT_UP_TO_CYCLE( busTiming.TIMING_READ_BA_WRITING );	\
+			g2 = read32( ARM_GPIO_GPLEV0 ); }						\
+		if ( baSpins__ >= RAD_BA_WAIT_LIMIT ) radBAWaitTimeouts++;	\
+		/* A spin that ended on BA high is a fresh reference too. */	\
+		if ( baSpins__ && ( g2 & bBA ) ) RAD_STAMP_BA_HIGH }		\
 	/* && short-circuits before the post-increment, so a BA-high issue leaves	\
-	   this at zero without a branch of its own. */		\
+	   this at zero without a branch of its own; a grace write also reads 0. */\
 	radBASpinsLastWrite = baSpins__; }
 
 

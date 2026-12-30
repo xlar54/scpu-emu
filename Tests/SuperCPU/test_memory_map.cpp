@@ -54,15 +54,53 @@ TEST( map_bank1_is_private_sram )
 	CHECK_EQ( f.map.m_Bank0Accesses, 0 );
 }
 
-TEST( map_bank1_port_bytes_alias_bank0 )
+// K508. VICE's mem_store2/mem_read2 (scpu64mem.c) send $010000/$010001 on a
+// v2 card to mem_sram[addr & 1]: the raw bank-0 bytes under the 6510 port. The
+// port latch and the banking map are reached only by a BANK-0 write to $00/$01
+// (zero_store -> pport_store). Before K508 these two handlers forwarded to the
+// live port, and Super Galaxy Rescue 64 -- WORK frame buffer at $010000 --
+// rewrote $00/$01 with its first two picture bytes every frame.
+TEST( map_bank1_bytes_0_and_1_alias_raw_bank0_sram_not_the_port )
 {
 	MapFixture f;
-	f.map.write8( 0x010000, 0x2F );
-	f.map.write8( 0x010001, 0x35 );
-	CHECK_EQ( f.bank0.m_Port00, 0x2F );
+	const u8 ddr = f.bank0.m_Port00, port = f.bank0.m_Port01;
+	const u8 mode = f.bank0.m_BankMode;
+
+	// Picture data at the bottom of bank 1: zero bytes, the worst case.
+	f.map.write8( 0x010000, 0x00 );
+	f.map.write8( 0x010001, 0x00 );
+
+	// Raw storage took it, both ways round.
+	CHECK_EQ( f.bank0.m_RAM[ 0 ], 0x00 );
+	CHECK_EQ( f.bank0.m_RAM[ 1 ], 0x00 );
+	CHECK_EQ( f.map.read8( 0x010000 ), 0x00 );
+	CHECK_EQ( f.map.read8( 0x010001 ), 0x00 );
+
+	// The port and the banking it drives did not move.
+	CHECK_EQ( f.bank0.m_Port00, ddr );
+	CHECK_EQ( f.bank0.m_Port01, port );
+	CHECK_EQ( f.bank0.m_BankMode, mode );
+
+	// Bank 0 still reads the PORT, which now differs from the raw bytes.
+	CHECK_EQ( f.map.read8( 0x000000 ), ddr );
+	CHECK( f.map.read8( 0x000001 ) != 0x00 );
+
+	// Nothing reached the C64 bus for any of it.
+	CHECK_EQ( f.map.m_Bank0Accesses, 2 );	// the two bank-0 port reads above
+}
+
+TEST( map_bank0_port_writes_are_still_live_and_visible_from_bank1 )
+{
+	MapFixture f;
+	// A bank-0 write to $01 IS the port: latch, banking, and the raw byte.
+	f.map.write8( 0x000001, 0x35 );
 	CHECK_EQ( f.bank0.m_Port01, 0x35 );
-	CHECK_EQ( f.map.read8( 0x010000 ), f.map.read8( 0x000000 ) );
-	CHECK_EQ( f.map.read8( 0x010001 ), f.map.read8( 0x000001 ) );
+	CHECK_EQ( f.bank0.m_RAM[ 1 ], 0x35 );
+	CHECK_EQ( f.map.read8( 0x010001 ), 0x35 );	// the alias sees the raw byte
+
+	f.map.write8( 0x000000, 0x2F );
+	CHECK_EQ( f.bank0.m_Port00, 0x2F );
+	CHECK_EQ( f.map.read8( 0x010000 ), 0x2F );
 }
 
 TEST( map_superram_is_addressable_across_16mb )

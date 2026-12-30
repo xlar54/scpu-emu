@@ -41,14 +41,23 @@ void CSuperCPUMemoryMap::reset()
 		m_Bank1[ i ] = 0;
 }
 
+// $010000/$010001 on a v2 card are the two bank-0 SRAM bytes that sit UNDER
+// the emulated 6510 port -- VICE's mem_store2/mem_read2 (scpu64mem.c) go to
+// mem_sram[addr & 1] for both banks and never near pport_store. They are NOT
+// the port: a bank-1 write here changes neither the latch nor the banking map,
+// and a bank-1 read returns the raw byte even when the port reads back
+// differently. K508: these used to forward to CC64Memory::read8/write8, i.e.
+// the LIVE port, so a program keeping a buffer at the bottom of bank 1 (Super
+// Galaxy Rescue 64's WORK frame at $010000) rewrote $00/$01 with its first two
+// picture bytes every frame, pulled the DDR to zero, and died.
 u8 CSuperCPUMemoryMap::readBank1Port( u16 offset )
 {
-	return m_Bank0 ? m_Bank0->read8( offset ) : 0xFF;
+	return m_Bank0 ? m_Bank0->m_RAM[ offset ] : 0xFF;
 }
 
 void CSuperCPUMemoryMap::writeBank1Port( u16 offset, u8 value )
 {
-	if ( m_Bank0 ) m_Bank0->write8( offset, value );
+	if ( m_Bank0 ) m_Bank0->m_RAM[ offset ] = value;
 }
 
 // ---------------------------------------------------------------------------
@@ -57,7 +66,12 @@ void CSuperCPUMemoryMap::writeBank1Port( u16 offset, u8 value )
 // note there.
 u8 CSuperCPUMemoryMap::readAbove( scpu_addr_t addr )
 {
-	m_FastAccesses++;
+	// K518: gated like the bank-0 counters. "Cold out-of-line path" was the
+	// assumption that left this unconditional; Galaxy Rescue runs its flush
+	// program from banks 3-4 and reads high-bank data every frame (CODEX hot-
+	// path review, 2026-12-29), so this was a dependent ldr/add/str on a
+	// number the Pi never prints, on that game's hottest path.
+	SCPU_COUNT_ACCESS( m_FastAccesses );
 
 	if ( addr < 0x020000 )
 		return m_Bank1[ addr - 0x010000 ];
@@ -97,7 +111,7 @@ u8 CSuperCPUMemoryMap::readAbove( scpu_addr_t addr )
 // Everything ABOVE bank 0; bank 0 is inlined in the header.
 void CSuperCPUMemoryMap::writeAbove( scpu_addr_t addr, u8 value )
 {
-	m_FastAccesses++;
+	SCPU_COUNT_ACCESS( m_FastAccesses );	// K518, see readAbove
 
 	if ( addr < 0x020000 )
 	{

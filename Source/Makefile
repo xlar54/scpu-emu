@@ -74,7 +74,10 @@ include ../Rules.mk
 # gets -Os -- measured to shrink step() to ~17KB, comfortably inside the
 # cache -- and the small hot memory/banking units get -O3. Target-specific
 # appends land after Rules.mk's -O2 on the command line, so they win.
-CPU/W65C816/w65c816.o:        CPPFLAGS += -Os
+# K521: with the default growth ratio (300) GCC -Os compiles the emulation
+# fast-path switch (case values spread over a range of 232) as a compare
+# tree; the ratio below lets it emit one jump table instead.
+CPU/W65C816/w65c816.o:        CPPFLAGS += -Os --param=jump-table-max-growth-ratio-for-size=1000
 CPU/W65C816/w65c816_opcodes.o: CPPFLAGS += -O3
 CPU/M6502/m6502.o:            CPPFLAGS += -O3
 C64/c64_memory.o:             CPPFLAGS += -O3

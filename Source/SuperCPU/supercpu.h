@@ -84,6 +84,62 @@ enum SCPUResyncDiagnosticPhase
 // turning every ordinary mirror drain into a 256-byte CPU pause.
 #define SCPU_MIRROR_SCREEN_BYTES_PER_OPPORTUNITY 256
 
+// K510: the physical burst size INSIDE the picture, and the IRQ yield.
+//
+// Every mirrored byte stops the guest for ~1.54us on the card (K509 measured
+// 2161 host cycles a byte) while the real beam keeps moving, so a 64-byte
+// in-picture installment is ~100us -- a line and a half -- during which a
+// raster interrupt that fires is not seen. Super Galaxy Rescue 64 changes the
+// sky colour from an IRQ every few lines; in flight its flush queues ~1700
+// bytes a frame, the drains cluster in the lower picture right after the
+// flush, and every gradient step that lands inside one is a line or two low.
+// Two measures: a configurable physical burst size inside the picture, and
+// before each burst a look at /IRQ -- if the line is asserted and the guest
+// has interrupts enabled, the opportunity ends so the guest can take it. The
+// yield is BOUNDED like the raster deferral: after SCPU_MIRROR_IRQ_YIELD_LIMIT
+// consecutive yields the drain proceeds regardless, so a handler that never
+// releases the line cannot stop mirroring.
+//
+// K511 added the IMMINENT-COMPARE rule beside it, in the picture and the
+// border alike: with the VIC raster interrupt enabled and the compare N lines
+// below the beam, a burst is shrunk to (N-1)*SCPU_MIRROR_BYTES_PER_LINE so it
+// ends before the compare line; with the compare on this or the next line
+// the opportunity is yielded. This rule does NOT wait for the guest's I flag
+// -- a guest with I set is most often the raster handler itself, about to
+// set the next compare of its chain, and a full burst there is exactly the
+// slip. When the yield bound expires the forced burst is half a line, not a
+// line and a half. Host model of Super Galaxy Rescue 64's flight (stop-cost
+// 15 and 25): chain slips 147 -> 0, the chain's rate 68% -> 100% of beam
+// frames, rendered frames per beam frame 62% -> 76%.
+//
+// The burst default STAYS 64. The host stop-cost model (gamerun --stopcost 15)
+// put 16-byte bursts against 64 on the game's own flight: gradient lateness
+// moved from 6.4% to 4.6% of colour steps, which the eye will not see, while
+// the extra per-burst overhead left 4x the active bytes owed at the end of the
+// picture. The knob exists for the card to disagree.
+#define SCPU_MIRROR_DISPLAY_CHUNK_DEFAULT 64
+#define SCPU_MIRROR_IRQ_YIELD_LIMIT 8
+// K511: how many mirrored bytes fit in one raster line when a raster compare
+// is imminent. A line is 63.5us and a byte ~1.5us (K509), so 42 would be the
+// line itself; 32 leaves room for the burst's own set-up and a badline's 40
+// stolen cycles landing inside it.
+#define SCPU_MIRROR_BYTES_PER_LINE 32
+// K511: the border installment for a DEEP queue at 20 MHz. The ordinary
+// border installment is one display ration (64 bytes an opportunity, ~96us of
+// a 154us slice), which carries ~2700 bytes across a PAL border. A double-
+// buffered 20 MHz game that flushes 1500-2700 changed bytes late in the
+// picture then flips at the top of the next one arrives at the flip still
+// owing 700-2600 of them, and the gradient chain's yields keep the picture
+// from catching up ahead of the beam. Every owed byte costs the same 1.5us
+// whenever it is sent; sending it in the border, before the flip, is the
+// only placement that is invisible. So when more than DEEP_QUEUE bytes are
+// pending and the guest is in turbo, a border opportunity may carry
+// DEEP_BORDER bytes -- still as 64-byte bursts with the raster and the IRQ
+// rules re-sampled between them. At 1 MHz nothing changes: the ration that
+// Mario's VSP placement was tuned against stays 64.
+#define SCPU_MIRROR_DEEP_QUEUE_BYTES 256
+#define SCPU_MIRROR_DEEP_BORDER_BYTES_PER_OPPORTUNITY 512
+
 // Passive IEC/mirror diagnostic. The last few serial-active epochs are kept
 // entirely in RAM and copied to the reset-button dump only after emulation has
 // stopped. This is intentionally not a live logger: filesystem or console work
@@ -318,6 +374,27 @@ public:
 	// thing to check if the screen does not change.
 	u32 m_RasterDeferRun = 0;
 	u64 m_RasterDeferred = 0;
+	u64 m_FramesRun = 0;		// K509: runFrame() calls, the divisor for the totals
+	// K510: in-picture opportunities ended early because /IRQ was asserted
+	// with the guest able to take it (run = consecutive, bounded; total =
+	// lifetime readout), and the in-picture burst size.
+	u32 m_IRQYieldRun = 0;
+	u64 m_IRQYields = 0;
+	// K511 breakdown: [0] /IRQ already asserted, [1] compare within a line,
+	// [2] bursts shrunk to end before an imminent compare.
+	u64 m_IRQYieldDetail[ 3 ] = { 0, 0, 0 };
+	u32 m_MirrorDisplayChunk = SCPU_MIRROR_DISPLAY_CHUNK_DEFAULT;
+	bool m_MirrorIRQYield = true;
+	// K511 deep-queue border installment (turbo only); no config key, the
+	// host runner toggles it for A/B.
+	bool m_MirrorDeepBorder = true;
+	void setMirrorDeepBorder( bool on ) { m_MirrorDeepBorder = on; }
+	// K510 beam-ahead delivery of active matrix/bitmap bytes inside the
+	// picture; see CWriteBuffer::flushUpToPolicy's aheadRow.
+	bool m_MirrorActiveAhead = true;
+	void setMirrorDisplayChunk( u32 bytes ) { m_MirrorDisplayChunk = bytes < 1 ? 1 : ( bytes > 64 ? 64 : bytes ); }
+	void setMirrorIRQYield( bool on ) { m_MirrorIRQYield = on; }
+	void setMirrorActiveAhead( bool on ) { m_MirrorActiveAhead = on; }
 	// How many consecutive opportunities may be skipped. Mario's window is
 	// about 62 C64 cycles against a 134-cycle slice, so a single deferral
 	// normally clears it; this is the runaway bound for a program that polls
