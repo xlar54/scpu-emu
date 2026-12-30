@@ -3237,3 +3237,60 @@ TEST( integration_text_screen_write_goes_through_during_a_serial_transaction )
 	CHECK_EQ( scpu.writeBuffer().pending(), 2u );
 	CHECK( bus.m_Memory[ 0x0452 ] != 0x33 );
 }
+
+// K527: a keyboard-row read that reports a key is read twice and the second
+// value wins; a disagreement is counted.
+namespace {
+class CGlitchBus : public CHostBus
+{
+public:
+	u32 m_DC01Reads = 0;
+	u8  m_First = 0xFF, m_Later = 0xFF;
+	u8 read( u16 addr ) override
+	{
+		if ( addr == 0xDC01 ) return ( m_DC01Reads++ == 0 ) ? m_First : m_Later;
+		return CHostBus::read( addr );
+	}
+};
+}
+
+TEST( integration_keyboard_row_read_is_confirmed_by_a_second_read )
+{
+	CGlitchBus bus;
+	CSuperCPU scpu;
+	u8 basic[ C64_BASIC_SIZE ] = {};
+	u8 kernal[ C64_KERNAL_SIZE ] = {};
+	kernal[ 0x1FFC ] = 0x00;
+	kernal[ 0x1FFD ] = 0xE0;
+	scpu.setBasicROM( basic );
+	scpu.setKernalROM( kernal );
+	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
+	CC64Memory &m = scpu.memory();
+	m.write8( 0x0001, 0x37 );
+	m.write8( 0xDC02, 0xFF );
+	m.write8( 0xDC00, 0x7F );
+
+	// Idle matrix: one read, nothing counted.
+	bus.m_DC01Reads = 0; bus.m_First = 0xFF; bus.m_Later = 0xFF;
+	CHECK_EQ( m.read8( 0xDC01 ), 0xFF );
+	CHECK_EQ( bus.m_DC01Reads, 1u );
+	CHECK_EQ( m.m_CIA1ConfirmReads, 0u );
+
+	// A read echoing the column byte, then the CIA's real answer.
+	bus.m_DC01Reads = 0; bus.m_First = 0x7F; bus.m_Later = 0xFF;
+	CHECK_EQ( m.read8( 0xDC01 ), 0xFF );
+	CHECK_EQ( bus.m_DC01Reads, 2u );
+	CHECK_EQ( m.m_CIA1ConfirmMismatch, 1u );
+	CHECK_EQ( m.m_CIA1ConfirmEcho, 1u );
+
+	// A real key: both reads agree, the key is reported, no mismatch.
+	bus.m_DC01Reads = 0; bus.m_First = 0xEF; bus.m_Later = 0xEF;
+	CHECK_EQ( m.read8( 0xDC01 ), 0xEF );
+	CHECK_EQ( m.m_CIA1ConfirmMismatch, 1u );
+
+	// Key off: a single read, passed through as it came.
+	m.m_CIA1ReadConfirm = false;
+	bus.m_DC01Reads = 0; bus.m_First = 0x7F; bus.m_Later = 0xFF;
+	CHECK_EQ( m.read8( 0xDC01 ), 0x7F );
+	CHECK_EQ( bus.m_DC01Reads, 1u );
+}

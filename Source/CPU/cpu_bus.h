@@ -68,6 +68,10 @@ public:
 	// unlike the active-low physical /IRQ and /NMI signals.
 	virtual bool irqAsserted() = 0;
 	virtual bool nmiAsserted() = 0;
+	// K531: a hardware IRQ has been taken. Lets a bus that synthesises a
+	// repaired IRQ retire it on entry, whichever core or bus path took it.
+	// Never called for BRK or NMI.
+	virtual void noteIRQTaken() {}
 
 	// Called once per emulated CPU cycle group so the implementation can
 	// account for elapsed time (VIC-II raster position, CIA timers, and the

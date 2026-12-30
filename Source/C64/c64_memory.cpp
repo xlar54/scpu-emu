@@ -1621,7 +1621,7 @@ bool CC64Memory::snapshotROMsFromBus()
 
 u8 CC64Memory::read8( scpu_addr_t addr )
 {
-	const u16 a = (u16)( addr & 0xFFFF );
+	u16 a = (u16)( addr & 0xFFFF );
 
 	// The 6510's on-chip port shadows the first two bytes of address space.
 	// $0001 must return the whole port, not just the three banking bits --
@@ -1687,6 +1687,13 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 
 	case REG_IO:
 		{
+			// K531 (CODEX core review): both CIAs decode four address bits and
+			// repeat every 16 bytes through their page. All bookkeeping below
+			// -- bank, IEC, timers, masks, ICR acknowledge -- matches the
+			// canonical register, so fold an alias onto it. Done only here,
+			// inside the decoded I/O branch: with I/O banked out these are
+			// distinct RAM bytes.
+			if ( ( a & 0xFE00 ) == 0xDC00 ) a &= 0xFF0F;
 			// Registers that live inside the cartridge never reach the C64.
 			u8 v;
 			if ( m_IO && m_IO->ioRead( a, v ) )
@@ -1744,7 +1751,39 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 				m_VSPD011ShadowReads++;
 			}
 			else
+			{
+				// K530: gated on the TRANSACTION window. K529 gated on the
+				// edge hold, which a JiffyDOS transfer barely arms (the card
+				// log showed 2 alignments in a whole load): the ROM selects
+				// 1MHz itself, so the pacing there is the locked explicit-
+				// slow kind, not the IEC throttle.
+				if ( a == 0xDD00 && m_IECActivityCycles != 0 && m_IECTimedAlign
+				     && m_C64 )
+					iecAlignAccess( 12 );		// 2.4 cycles: read in cycle 4
+				m_LastBusWasRead = true;
 				v = m_C64 ? m_C64->read( a ) : 0xFF;
+			}
+			// K527: a keyboard-row read that reports a key is taken twice.
+			// $DC01 is a port register, so a second read has no side effect,
+			// and an idle matrix ($FF, the overwhelming case) pays nothing.
+			// The second value is the one the guest gets; a disagreement is a
+			// bus read that did not carry the CIA's answer, and it is kept.
+			if ( ( a & 0xFF0F ) == 0xDC01 && v != 0xFF && m_CIA1ReadConfirm
+			     && m_C64 )
+			{
+				const u8 again = m_C64->read( a );
+				m_CIA1ConfirmReads++;
+				if ( again != v )
+				{
+					const u32 slot = (u32)( m_CIA1ConfirmMismatch++ & 7 );
+					m_CIA1ConfirmLog[ slot ] = (u32)v | ( (u32)again << 8 )
+						| ( (u32)m_CIA1LastPRAWrite << 16 )
+						| ( (u32)m_CIA1LastDDRAWrite << 24 );
+					m_CIA1ConfirmCyc[ slot ] = m_EmuCycles;
+					if ( v == m_CIA1LastPRAWrite ) m_CIA1ConfirmEcho++;
+					v = again;
+				}
+			}
 			if ( a >= 0xD000 && a < 0xD400 && vicReadRegister == 0x12 )
 				noteVSPRasterAnchor( v );
 			// K525: A READ OF $DC0D ACKNOWLEDGES CIA1 AND CAN RELEASE /IRQ, so
@@ -1921,7 +1960,7 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 
 void CC64Memory::write8( scpu_addr_t addr, u8 value )
 {
-	const u16 a = (u16)( addr & 0xFFFF );
+	u16 a = (u16)( addr & 0xFFFF );
 
 	if ( a <= 1 )
 	{
@@ -1955,6 +1994,7 @@ void CC64Memory::write8( scpu_addr_t addr, u8 value )
 
 	if ( c64WriteIsIO( a, m_BankMode ) )
 	{
+		if ( ( a & 0xFE00 ) == 0xDC00 ) a &= 0xFF0F;	// K531: CIA register aliases
 		const u32 physicalMapBefore = m_DisplayRelocGeneration;
 		if ( m_IO && m_IO->ioWrite( a, value ) )
 		{
@@ -2207,6 +2247,8 @@ void CC64Memory::write8( scpu_addr_t addr, u8 value )
 		// snapshots the colour array once per completed frame instead; mid-frame
 		// colour-RAM rewrites are outside the replay fidelity contract.
 		m_IOLog[ m_IOLogPos++ & 63 ] = (u32)a | ( (u32)value << 16 ) | ( 1u << 24 );
+		if ( ( a & 0xFF0F ) == 0xDC00 ) m_CIA1LastPRAWrite = value;		// K527
+		if ( ( a & 0xFF0F ) == 0xDC02 ) m_CIA1LastDDRAWrite = value;
 		if ( ( a & 0xFE00 ) == 0xDC00 )
 		{
 			m_CIALastRead = 0xFFFFFFFF;		// a write resets read compression
@@ -2370,7 +2412,19 @@ void CC64Memory::write8( scpu_addr_t addr, u8 value )
 			          || vicReg == 0x19 || vicReg == 0x21 ) )
 				noteIRQEvent( 6, (u8)a, 0 );
 			if ( placedInWindow ) m_C64->setWriteTurnaroundMinimal( true );
+			// K529: a serial-port write lands in its instruction's last cycle,
+			// as a 6510's does. After a read the bus turnaround already costs
+			// those cycles, so only a write following a write waits.
+			// A write that follows a read pays two idle periods of bus
+			// turnaround inside the primitive, so it is entered 0.4 cycles
+			// into the slot and still lands in cycle 4.
+			const bool iecTimed = a == 0xDD00 && m_IECActivityCycles != 0
+			                   && m_IECTimedAlign;
+			if ( iecTimed ) iecAlignAccess( m_LastBusWasRead ? 2 : 12 );
+			m_LastBusWasRead = false;
 			m_C64->write( a, physicalValue );
+			if ( iecTimed )
+				m_IECReanchorAt = m_C64->hostCycles();
 			if ( placedInWindow ) m_C64->setWriteTurnaroundMinimal( false );
 			// K518 instrument: the $D021 write's return, so B21->P21 is the
 			// physical write alone and P21->B12 the software between writes.
@@ -2729,9 +2783,62 @@ void CC64Memory::baStallSettle( bool iecActive )
 	m_IntCredit = 0xFFFFF;
 }
 
+// K529. Under 1MHz serial pacing the tick is per instruction and the physical
+// access is issued the moment the instruction is interpreted -- the START of
+// its time slot. A 6510 performs an absolute-addressed access in the LAST of
+// its four cycles. JiffyDOS samples $DD00 at fixed cycle counts after its own
+// handshake write, so every sample was taken about two cycles early; measured
+// as 54 bad bytes in a 1.4MB load, each one the third bit pair read while the
+// drive still showed the second. Wait until 2.4 cycles into the slot: the bus
+// primitive then aligns to the next PHI edge and the access occupies cycle 4.
+void CC64Memory::iecAlignAccess( u32 fifths )
+{
+	const u64 perC64 = m_HostPerEmuQ16Slow >> 16;
+	if ( !perC64 ) return;
+	const u64 slot = m_PacingAnchor
+	               + ( ( m_PacingDebtCycles * m_HostPerEmuQ16Slow ) >> 16 );
+	const u64 target = slot + ( (u64)fifths * perC64 ) / 5;
+	u64 now = m_C64->hostCycles();
+	const s64 wait = (s64)( target - now );
+	if ( wait <= 0 || wait > (s64)( 4 * perC64 ) )
+	{
+		m_IECAlignSkipped++;
+		return;
+	}
+	const u64 from = now;
+	// Bounded: at most four C64 cycles of waiting is a few thousand clock
+	// reads on the Pi; a host or test bus whose clock does not advance must
+	// not hang here.
+	u32 guard = 1u << 16;
+	do {
+		now = m_C64->hostCycles();
+	} while ( (s64)( target - now ) > 0 && --guard );
+	m_IECAlignWaits++;
+	m_IECAlignWaitHost += now - from;
+}
+
 void CC64Memory::tickSettle( bool iecActive )
 {
 	u64 now = m_C64->hostCycles();
+	// K529: the settle after a serial-port write re-anchors on where the write
+	// actually ended, so the samples that follow are counted from the edge the
+	// drive saw rather than from the slot the write was scheduled in.
+	if ( m_IECReanchorAt )
+	{
+		const u64 at = m_IECReanchorAt;
+		m_IECReanchorAt = 0;
+		// Only the unlocked IEC throttle re-anchors. Under explicit 1MHz the
+		// grid holds a measured PHI phase and the access now ends a quarter
+		// cycle past its slot, which the credit arm carries exactly.
+		if ( iecActive )
+		{
+			m_PacingAnchor = at;
+			m_PacingDebtCycles = 0;
+			m_IECReanchors++;
+			if ( m_BAStallMode ) baStallSettle( true );
+			return;
+		}
+	}
 	// VIDEO_MODE 1 keepalive. Mode 0's physical DRAM mirroring naturally keeps
 	// the bus busy; exclusive HDMI removes that traffic and exposes unreliable
 	// cold first transfers. Keep the bus warm with one harmless same-polarity

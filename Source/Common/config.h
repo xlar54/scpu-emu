@@ -29,7 +29,7 @@
 #define _config_h
 
 
-#define TIMING_NAMES 64
+#define TIMING_NAMES 67
 const char timingNames[][32] = {
 	"WAIT_FOR_SIGNALS", 
 	"WAIT_CYCLE_READ", 
@@ -266,6 +266,15 @@ const char timingNames[][32] = {
 	// text-screen write at the moment the guest makes it, so a loader's
 	// progress display reaches the real screen. 1 (default) on, exact 0 off.
 	"IEC_SCREEN_THROUGH",
+	// K527: read a non-idle $DC01 (keyboard rows) a second time and use the
+	// second value. 1 (default) on, exact 0 off.
+	"CIA1_READ_CONFIRM",
+	// K528: 1 = the RAD button also writes the SuperCPU RAM to the card
+	// (SCPU/simm.bin, SCPU/ram01.bin) for offline comparison. Default 0.
+	"RAM_DUMP",
+	// K529: place $DD00 accesses in the last cycle of their instruction
+	// while the serial bus is active. 1 (default) on, exact 0 off.
+	"IEC_TIMED_ALIGN",
 };
 
 // A missing comma between two entries concatenates the literals, silently
@@ -410,6 +419,9 @@ extern int cfgMirrorActiveAhead;	// default 1
 extern int cfgBAWriteGrace;
 extern int cfgMirrorBackPriority;	// K522, default 1
 extern int cfgIECScreenThrough;		// K526, default 1
+extern int cfgCIA1ReadConfirm;		// K527, default 1
+extern int cfgRAMDump;				// K528, default 0
+extern int cfgIECTimedAlign;		// K529, default 1
 extern int cfgIRQRingDetail;	// K520, default 0
 
 #define SCPU_CFG_DIAG_MINIMAL_DEFAULT 0

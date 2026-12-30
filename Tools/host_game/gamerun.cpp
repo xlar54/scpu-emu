@@ -326,6 +326,7 @@ int main( int argc, char **argv )
 	const char *lblPath = 0;
 	const char *romPath = "ROMs/scpu-dos-2.04.bin";
 	u32 frames = 1500;
+	u32 pressFrame = 0xFFFFFFFF; u8 pressValue = 0xFF;	// --press01 F HH: $DC01 reads HH for frames F..F+5
 	u32 benchFrames = 0;		// --bench N: time N frames after RUN, no analysis
 	bool trace = false, fly = false, stats = false;
 	u32 watchFrom = 0xFFFFFFFF, budget = 0xFFFFFFFF, renderFrom = 0xFFFFFFFF, stopTenths = 0;
@@ -334,6 +335,7 @@ int main( int argc, char **argv )
 	{
 		if ( !strcmp( argv[ i ], "--watch01" ) && i + 1 < argc ) { watchFrom = (u32)atoi( argv[ ++i ] ); continue; }
 		if ( !strcmp( argv[ i ], "--fly" ) ) { fly = true; continue; }
+		if ( !strcmp( argv[ i ], "--press01" ) && i + 2 < argc ) { pressFrame = (u32)atoi( argv[ ++i ] ); pressValue = (u8)strtoul( argv[ ++i ], 0, 16 ); continue; }
 		if ( !strcmp( argv[ i ], "--bench" ) && i + 1 < argc ) { benchFrames = (u32)atoi( argv[ ++i ] ); continue; }
 		if ( !strcmp( argv[ i ], "--budget" ) && i + 1 < argc ) { budget = (u32)atoi( argv[ ++i ] ); continue; }
 		if ( !strcmp( argv[ i ], "--stats" ) ) { stats = true; continue; }
@@ -546,8 +548,20 @@ int main( int argc, char **argv )
 			if ( f >= 500 ) j &= (u8)~0x05;
 			bus.joy = j;
 		}
+		if ( pressFrame != 0xFFFFFFFF )
+			{
+			const u32 per = getenv( "GAMERUN_PRESS_PERIOD" ) ? (u32)atoi( getenv( "GAMERUN_PRESS_PERIOD" ) ) : 0;
+			const bool on = f >= pressFrame && ( per ? ( ( f - pressFrame ) % per ) < 6 : f < pressFrame + 6 );
+			bus.m_Memory[ 0xDC01 ] = on ? pressValue : 0xFF;
+		}
 		const u32 flipsBefore = bus.flips; const u32 pendBefore = bus.pendingAtFlipMax;
 		scpu.runFrame();
+		if ( getenv( "GAMERUN_DUMP" ) && f == (u32)atoi( getenv( "GAMERUN_DUMP_FRAME" ) ? getenv( "GAMERUN_DUMP_FRAME" ) : "0" ) )
+		{
+			FILE *df = fopen( getenv( "GAMERUN_DUMP" ), "wb" );
+			if ( df ) { fwrite( mem.m_RAM, 1, 0x10000, df ); fclose( df ); }
+			printf( "dumped RAM at frame %u, nmis=%llu\n", f, (unsigned long long)cpu->m_NMIsTaken );
+		}
 		const u32 pc = (u32)cpu->pc();
 		if ( stats )
 		{

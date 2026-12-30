@@ -2787,6 +2787,48 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 	scpuLineDecimal64( dst, capacity, length,
 	                   superCPU.memory().m_IECScreenThroughBytes );
 	scpuLineText( dst, capacity, length, "\r\n" );
+	{
+		const CC64Memory &cm = superCPU.memory();
+		scpuLineText( dst, capacity, length, "cia1confirm: on=" );
+		scpuLineDecimal( dst, capacity, length, cm.m_CIA1ReadConfirm ? 1 : 0 );
+		scpuLineText( dst, capacity, length, " reads=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_CIA1ConfirmReads );
+		scpuLineText( dst, capacity, length, " mismatch=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_CIA1ConfirmMismatch );
+		scpuLineText( dst, capacity, length, " echo=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_CIA1ConfirmEcho );
+		scpuLineText( dst, capacity, length, " last(first/second/pra/ddra@cyc):" );
+		for ( u32 i = 0; i < 8; i++ )
+		{
+			const u32 e = cm.m_CIA1ConfirmLog[ i ];
+			if ( !cm.m_CIA1ConfirmCyc[ i ] ) continue;
+			scpuLineChar( dst, capacity, length, ' ' );
+			scpuLineHexByte( dst, capacity, length, (u8)e );
+			scpuLineChar( dst, capacity, length, '/' );
+			scpuLineHexByte( dst, capacity, length, (u8)( e >> 8 ) );
+			scpuLineChar( dst, capacity, length, '/' );
+			scpuLineHexByte( dst, capacity, length, (u8)( e >> 16 ) );
+			scpuLineChar( dst, capacity, length, '/' );
+			scpuLineHexByte( dst, capacity, length, (u8)( e >> 24 ) );
+			scpuLineChar( dst, capacity, length, '@' );
+			scpuLineDecimal64( dst, capacity, length, cm.m_CIA1ConfirmCyc[ i ] );
+		}
+		scpuLineText( dst, capacity, length, "\r\n" );
+	}
+	{
+		const CC64Memory &cm = superCPU.memory();
+		scpuLineText( dst, capacity, length, "iecalign: on=" );
+		scpuLineDecimal( dst, capacity, length, cm.m_IECTimedAlign ? 1 : 0 );
+		scpuLineText( dst, capacity, length, " waits=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_IECAlignWaits );
+		scpuLineText( dst, capacity, length, " skipped=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_IECAlignSkipped );
+		scpuLineText( dst, capacity, length, " wait-host=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_IECAlignWaitHost );
+		scpuLineText( dst, capacity, length, " reanchors=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_IECReanchors );
+		scpuLineText( dst, capacity, length, "\r\n" );
+	}
 	scpuLineText( dst, capacity, length, "iecwin: mode=" );
 	scpuLineDecimal( dst, capacity, length,
 	                 (int)superCPU.memory().m_IECWindowMode );
@@ -3365,6 +3407,21 @@ static bool scpuSaveRuntimeBusDiag( const SCPURuntimeResult &runtime )
 		                            SCPU_VSP_TRACE_FILE,
 		                            (u8 *)vspDiag, vspSize );
 	}
+	// K528: raw RAM for offline comparison against the files a loader read.
+	if ( cfgRAMDump )
+	{
+		CFastRAM &simm = superCPU.fastRAM();
+		if ( simm.present() )
+			writeFile( s_Logger, SCPU_DRIVE, "SD:SCPU/simm.bin",
+			           simm.raw(), simm.sizeBytes() );
+		static u8 low[ 0x20000 ];
+		for ( u32 i = 0; i < 0x10000; i++ )
+		{
+			low[ i ] = superCPU.memory().m_RAM[ i ];
+			low[ 0x10000 + i ] = superCPU.memoryMap().m_Bank1[ i ];
+		}
+		writeFile( s_Logger, SCPU_DRIVE, "SD:SCPU/ram01.bin", low, sizeof low );
+	}
 	return busDiagSaved && vspTraceSaved;
 }
 
@@ -3940,6 +3997,8 @@ void scpuBootRun( CLogger *logger )
 	superCPU.setMirrorActiveAhead( cfgMirrorActiveAhead != 0 );
 	superCPU.memory().m_BackPriorityEnable = ( cfgMirrorBackPriority != 0 );	// K522
 	superCPU.memory().m_IECScreenThrough = ( cfgIECScreenThrough != 0 );	// K526
+	superCPU.memory().m_CIA1ReadConfirm = ( cfgCIA1ReadConfirm != 0 );	// K527
+	superCPU.memory().m_IECTimedAlign = ( cfgIECTimedAlign != 0 );	// K529
 	logger->Write( "SCPU", LogNotice,
 	               "mirror in-picture: chunk=%d irq-yield=%s active-ahead=%s",
 	               cfgMirrorDisplayChunk,

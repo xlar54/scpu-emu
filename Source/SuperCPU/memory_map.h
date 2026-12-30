@@ -110,7 +110,7 @@ public:
 	// touch.
 	u64 interruptContext()
 		{ return m_Bank0 ? m_Bank0->interruptContext() : 0; }
-	void noteIRQTaken() { if ( m_Bank0 ) m_Bank0->noteIRQTaken(); }	// K523
+	void noteIRQTaken() override { if ( m_Bank0 ) m_Bank0->noteIRQTaken(); }	// K523
 	// K523 operand window; see CC64Memory::readWindow. Bank 0 only.
 	__attribute__((always_inline)) const u8 *readWindow( scpu_addr_t addr, u32 n ) const
 		{ return ( addr < 0x010000 && m_Bank0 ) ? m_Bank0->readWindow( (u16)addr, n ) : nullptr; }

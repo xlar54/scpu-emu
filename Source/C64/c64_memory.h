@@ -2018,6 +2018,7 @@ public:
 		tickSettle( iecActive );
 	}
 	void tickSettle( bool iecActive );
+	void iecAlignAccess( u32 fifths );		// K529/K530: wait to fifths/5 cycles into the slot
 	// Out of line, and called only from tickSettle -- which is itself out of
 	// line and TAIL-CALLED from tickFast. Measured in the shipped K451 object
 	// with the project's own aarch64-none-elf-objdump:
@@ -2130,7 +2131,12 @@ public:
 	// More guest cycles than one batch can advance m_EmuCycles by, I/O stretch
 	// included: eight instructions of at most 9 cycles, each of whose accesses
 	// can add up to two C64 cycles of stretch at 20 per C64 cycle.
-	static const u64 SCPU_CIA2_DEADLINE_NEAR = 512;
+	// K531 (CODEX core review): 512 counted one I/O byte per instruction. A
+	// 16-bit read-modify-write on an I/O register makes up to six accesses
+	// (two reads, the dummy, two writes, plus an indexed dummy read), each
+	// stretched by up to two C64 cycles = 40 guest cycles at 20MHz, on top of
+	// at most 9 cycles of its own: 8 x ( 9 + 6 x 40 ) = 1992.
+	static const u64 SCPU_CIA2_DEADLINE_NEAR = 2048;
 	bool cia2DeadlineNear() const
 	{ return m_CIA2NMIDeadline <= m_EmuCycles + SCPU_CIA2_DEADLINE_NEAR; }
 	bool fineTicksRequired() const
@@ -3553,6 +3559,18 @@ public:
 	// K526, config IEC_SCREEN_THROUGH: see mirrorRamWriteAccepted.
 	bool m_IECScreenThrough = true;
 	u64  m_IECScreenThroughBytes = 0;
+	// K529: serial-port accesses placed in their instruction's last cycle.
+	bool m_IECTimedAlign = true;
+	bool m_LastBusWasRead = false;
+	u64  m_IECReanchorAt = 0;
+	u64  m_IECAlignWaits = 0, m_IECAlignSkipped = 0, m_IECAlignWaitHost = 0;
+	u64  m_IECReanchors = 0;
+	// K527: second read of a non-idle $DC01; see the read path.
+	bool m_CIA1ReadConfirm = true;
+	u8   m_CIA1LastPRAWrite = 0xFF, m_CIA1LastDDRAWrite = 0;
+	u64  m_CIA1ConfirmReads = 0, m_CIA1ConfirmMismatch = 0, m_CIA1ConfirmEcho = 0;
+	u32  m_CIA1ConfirmLog[ 8 ] = {};	// first | second<<8 | last $DC00 write<<16 | last $DC02 write<<24
+	u64  m_CIA1ConfirmCyc[ 8 ] = {};
 	u64  m_BackPriorityBytes = 0;
 	u64  m_BankFlips = 0;
 	u64  m_CharsetHeldBytes = 0;
@@ -3713,7 +3731,7 @@ public:
 	// WRITES the guest made, which m_CIALog already carries, and from the
 	// /IRQ pin's behaviour across the VIC acknowledgement.
 	u64 interruptContext();
-	void noteIRQTaken();		// K523: unconditional, IRQ only
+	void noteIRQTaken() override;		// K523: unconditional, IRQ only
 	VICIntCtlWrite m_ICtlRing[ SCPU_ICTL_RING ] = {};
 	// THE LATCHED COPY, and it is the difference between a capture that
 	// answers the question and one that does not. The button is pressed

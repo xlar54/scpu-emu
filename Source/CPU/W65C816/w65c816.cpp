@@ -534,6 +534,7 @@ u32 CW65C816::stepInner()
 		noteInterruptContext( freshSample, carriedLine );
 		// K523: delivery state, never behind the diagnostic ring's freeze.
 		if ( m_FastBus ) m_FastBus->noteIRQTaken();
+		else m_Bus->noteIRQTaken();		// K531: the generic bus path too
 		const u32 c = m_E ? 7 : 8;
 		serviceInterrupt( W65_VEC_NATIVE_IRQ, W65_VEC_EMU_IRQ, false );
 		// Which RUNG this interrupt entered. Mario re-points $FFFE three times

@@ -125,6 +125,7 @@ u32 CM6502::serviceNMI()
 
 u32 CM6502::serviceIRQ()
 {
+	m_Bus->noteIRQTaken();		// K531
 	push16( m_PC );
 	push( (u8)( ( m_P | M6502_U ) & ~M6502_B ) );
 	m_P |= M6502_I;
