@@ -2827,6 +2827,14 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 		scpuLineDecimal64( dst, capacity, length, cm.m_IECAlignWaitHost );
 		scpuLineText( dst, capacity, length, " reanchors=" );
 		scpuLineDecimal64( dst, capacity, length, cm.m_IECReanchors );
+		scpuLineText( dst, capacity, length, "\r\ncia2poll: on=" );
+		scpuLineDecimal( dst, capacity, length, cm.m_CIA2PollFine ? 1 : 0 );
+		scpuLineText( dst, capacity, length, " icr-reads=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_CIA2ICRPollReads );
+		scpuLineText( dst, capacity, length, " arms=" );
+		scpuLineDecimal64( dst, capacity, length, cm.m_CIA2ICRPollArms );
+		scpuLineText( dst, capacity, length, " polled-now=" );
+		scpuLineDecimal( dst, capacity, length, cm.m_CIA2ICRPolled ? 1 : 0 );
 		scpuLineText( dst, capacity, length, "\r\n" );
 	}
 	scpuLineText( dst, capacity, length, "iecwin: mode=" );
@@ -3999,6 +4007,7 @@ void scpuBootRun( CLogger *logger )
 	superCPU.memory().m_IECScreenThrough = ( cfgIECScreenThrough != 0 );	// K526
 	superCPU.memory().m_CIA1ReadConfirm = ( cfgCIA1ReadConfirm != 0 );	// K527
 	superCPU.memory().m_IECTimedAlign = ( cfgIECTimedAlign != 0 );	// K529
+	superCPU.memory().m_CIA2PollFine = ( cfgCIA2PollFine != 0 );	// K532
 	logger->Write( "SCPU", LogNotice,
 	               "mirror in-picture: chunk=%d irq-yield=%s active-ahead=%s",
 	               cfgMirrorDisplayChunk,

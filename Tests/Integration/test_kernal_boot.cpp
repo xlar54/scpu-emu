@@ -3188,6 +3188,48 @@ TEST( integration_masked_cia2_timer_does_not_force_fine_ticks )
 	CHECK( !m.fineTicksFlag() );
 }
 
+// K532: Mario also runs a masked CIA2 timer, but it POLLS the ICR. Until K525
+// that kept it on fine ticks, the regime its VSP timing was tuned in.
+TEST( integration_polled_masked_cia2_timer_keeps_fine_ticks )
+{
+	CHostBus bus;
+	CSuperCPU scpu;
+	u8 basic[ C64_BASIC_SIZE ] = {};
+	u8 kernal[ C64_KERNAL_SIZE ] = {};
+	kernal[ 0x1FFC ] = 0x00;
+	kernal[ 0x1FFD ] = 0xE0;
+	scpu.setBasicROM( basic );
+	scpu.setKernalROM( kernal );
+	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
+	CC64Memory &m = scpu.memory();
+	m.setPacing( 0, 20000000 );
+	m.write8( 0xDD0D, 0x7F );
+	m.write8( 0xDD04, 0xFF );
+	m.write8( 0xDD05, 0xFF );
+	m.write8( 0xDD0E, 0x01 );
+	m.tickFast( 4 );
+	CHECK( !m.fineTicksFlag() );		// masked, unpolled: batched
+
+	(void)m.read8( 0xDD0D );			// the program polls the ICR
+	CHECK( m.fineTicksRequired() );
+	CHECK( m.fineTicksFlag() );
+	m.tickFast( 4 );
+	CHECK( m.fineTicksFlag() );		// and it holds across ticks
+
+	// It stops polling: after the window the timer is batched again.
+	m.m_CIA2ICRReadAt = 0;
+	m.m_EmuCycles = CC64Memory::SCPU_CIA2_POLL_WINDOW + 100;
+	m.m_CIA2NMIDeadline = m.m_CIA2TADeadline = m.m_EmuCycles + 1000000;
+	m.tickFast( 4 );
+	CHECK( !m.m_CIA2ICRPolled );
+	CHECK( !m.fineTicksFlag() );
+
+	// Switched off, a poll changes nothing.
+	m.m_CIA2PollFine = false;
+	(void)m.read8( 0xDD0D );
+	CHECK( !m.fineTicksFlag() );
+}
+
 // K526: a loader that keeps the serial bus busy never had its screen output
 // delivered, because every flush site waits for a quiet bus.
 TEST( integration_text_screen_write_goes_through_during_a_serial_transaction )
@@ -3222,19 +3264,35 @@ TEST( integration_text_screen_write_goes_through_during_a_serial_transaction )
 	m.write8( 0xDD00, 0x0F );		// ATN asserted: opens the window
 	CHECK( m.iecBusActive() );
 	m.write8( 0x0451, 0x32 );
-	CHECK_EQ( scpu.writeBuffer().pending(), 0u );
 	CHECK_EQ( bus.m_Memory[ 0x0451 ], 0x32 );
 	CHECK_EQ( m.m_IECScreenThroughBytes, throughBefore + 1 );
+	// K533: its queue entry stays (no FIFO scan); it re-delivers later.
+	CHECK_EQ( scpu.writeBuffer().pending(), 1u );
+
+	// K533: it is THIS cell that goes out, however much older work is queued.
+	m.write8( 0x0460, 0x41 );
+	m.write8( 0x0460, 0x42 );
+	CHECK_EQ( bus.m_Memory[ 0x0460 ], 0x42 );
 
 	// Anything outside the matrix still waits.
+	const u32 queued = scpu.writeBuffer().pending();
 	m.write8( 0x2000, 0x55 );
-	CHECK_EQ( scpu.writeBuffer().pending(), 1u );
+	CHECK_EQ( scpu.writeBuffer().pending(), queued + 1 );
 	CHECK( bus.m_Memory[ 0x2000 ] != 0x55 );
+
+	// K533: bitmap mode -- the matrix is colour data, it waits like the rest.
+	const u64 throughText = m.m_IECScreenThroughBytes;
+	m.write8( 0xD011, 0x3B );
+	m.write8( 0xDD00, 0x0F );
+	CHECK( m.iecBusActive() );
+	m.write8( 0x0470, 0x77 );
+	CHECK( bus.m_Memory[ 0x0470 ] != 0x77 );
+	CHECK_EQ( m.m_IECScreenThroughBytes, throughText );
+	m.write8( 0xD011, 0x1B );
 
 	// And the key switches it off.
 	m.m_IECScreenThrough = false;
 	m.write8( 0x0452, 0x33 );
-	CHECK_EQ( scpu.writeBuffer().pending(), 2u );
 	CHECK( bus.m_Memory[ 0x0452 ] != 0x33 );
 }
 

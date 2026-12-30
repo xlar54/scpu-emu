@@ -1257,20 +1257,29 @@ u32 CW65C816::stepInner()
 		break;
 	case 0xFC:															// JSR (abs,X) -- "new" stack, pointer from PBR
 		{
-			u16 ptr = (u16)( fetch16() + getX() );
-			push16New( (u16)( m_PC - 1 ) );	// pushed BEFORE the pointer is read
-			m_PC = (u16)( read8( ( (u32)m_PBR << 16 ) | ptr )
-			     | ( (u16)read8( ( (u32)m_PBR << 16 ) | (u16)( ptr + 1 ) ) << 8 ) );
+			// K533 (CODEX, WDC table 5-7 2a): the return address is pushed
+			// BETWEEN the two operand bytes, so an operand overlapping the
+			// stack reads the pushed byte.
+			const u8 low = fetch8();
+			push16New( m_PC );
+			const u8 high = fetch8();
+			const u16 ptr = (u16)( (u16)( low | ( (u16)high << 8 ) ) + getX() );
+			const u8 targetLow = read8( ( (u32)m_PBR << 16 ) | ptr );
+			const u8 targetHigh = read8( ( (u32)m_PBR << 16 ) | (u16)( ptr + 1 ) );
+			m_PC = (u16)( targetLow | ( (u16)targetHigh << 8 ) );
 			applyE();
 		}
 		break;
 	case 0x22:															// JSL long -- "new" stack, 3 bytes
 		{
-			u32 target = fetch24();
-			push8New( m_PBR );				// pushed before the new bank is taken up
+			// K533 (CODEX, WDC table 5-7 4c): old PBR is pushed BEFORE the
+			// new bank byte is fetched.
+			const u16 target = fetch16();
+			push8New( m_PBR );
+			const u8 newBank = fetch8();
 			push16New( (u16)( m_PC - 1 ) );
-			m_PC  = (u16)( target & 0xFFFF );
-			m_PBR = (u8)( target >> 16 );
+			m_PC  = target;
+			m_PBR = newBank;
 			applyE();
 		}
 		break;

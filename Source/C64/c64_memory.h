@@ -120,10 +120,11 @@ public:
 	u64 m_MirrorFloorSkipped = 0;
 	virtual void flush() = 0;
 	virtual u32  pendingBytes() { return 0; }
-	// K526: deliver up to maxBytes of what is pending in [base,base+len) NOW,
-	// leaving the rest of the queue alone. Returns bytes delivered.
-	virtual u32  deliverRange( u32 base, u32 len, u32 maxBytes )
-	{ (void)base; (void)len; (void)maxBytes; return 0; }
+	// K533: put the cell just written on the bus NOW. One physical write, no
+	// queue scan; whatever is queued for it stays queued and re-delivers.
+	// Returns bytes delivered (0 or 1).
+	virtual u32  deliverCell( u16 addr, u8 value )
+	{ (void)addr; (void)value; return 0; }
 	// The physical VIC backing map changed after a $D011/$D018/$DD00 write.
 	// Implementations may re-queue the newly selected guest-shadow regions;
 	// timing-only or test sinks can ignore it.
@@ -2004,6 +2005,9 @@ public:
 		}
 
 		// K521: this tick's own countdowns and clears are done; re-derive.
+		// K532: a program that stopped polling the ICR goes back to batching.
+		if ( m_CIA2ICRPolled && m_EmuCycles - m_CIA2ICRReadAt > SCPU_CIA2_POLL_WINDOW )
+			m_CIA2ICRPolled = false;
 		if ( m_FineTicks ) syncFineTicks();
 		else if ( m_CIA2NMIDeadline && cia2DeadlineNear() ) m_FineTicks = 1;	// K526
 
@@ -2166,7 +2170,7 @@ public:
 		    // before every underflow runs on fine ticks, exactly as before
 		    // K525; tickFast raises the flag when the deadline comes in range.
 		    || ( m_CIA2NMIDeadline != 0
-		         && ( m_CIA2NMIOwned || cia2DeadlineNear() ) )
+		         && ( m_CIA2NMIOwned || m_CIA2ICRPolled || cia2DeadlineNear() ) )
 		    || m_CIA2ArmPending != 0
 		    || ( m_SelectedEmulatedHz != 0
 		         && m_SelectedEmulatedHz <= 1000000u );
@@ -2297,6 +2301,18 @@ public:
 	// mask clears, the line passes through again untouched.
 	bool m_NMIRetimeEnable = true;		// config NMI_RETIME
 	bool m_CIA2NMIOwned = false;		// timers own the line: synth-only delivery
+	// K532: A MASKED TIMER WHOSE ICR THE PROGRAM POLLS. Mario runs a CIA2 timer
+	// with its interrupt masked and reads $DD0D several times a frame; until
+	// K525 that kept it on instruction-exact ticks permanently, which is the
+	// regime all of its VSP work was done in. K525 batched masked timers for
+	// Metal Dust (which never reads $DD0D) and took Mario along. A guest ICR
+	// read within the last SCPU_CIA2_POLL_WINDOW guest cycles (about twelve
+	// frames at 20MHz) restores the old regime for that program only.
+	static const u64 SCPU_CIA2_POLL_WINDOW = 4000000;
+	bool m_CIA2PollFine = true;			// config CIA2_POLL_FINE
+	bool m_CIA2ICRPolled = false;
+	u64  m_CIA2ICRReadAt = 0;
+	u64  m_CIA2ICRPollReads = 0, m_CIA2ICRPollArms = 0;
 	bool m_SynthNMIActive = false;		// synthetic level; falls on ICR read/mask clear
 	u8   m_CIA2ICRMask = 0;				// CIA2 interrupt enable mask, bits 0/1 = timers
 	// Underflows latch here REGARDLESS of the mask, like the chip's ICR: a

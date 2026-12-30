@@ -29,7 +29,7 @@
 #define _config_h
 
 
-#define TIMING_NAMES 67
+#define TIMING_NAMES 68
 const char timingNames[][32] = {
 	"WAIT_FOR_SIGNALS", 
 	"WAIT_CYCLE_READ", 
@@ -275,6 +275,9 @@ const char timingNames[][32] = {
 	// K529: place $DD00 accesses in the last cycle of their instruction
 	// while the serial bus is active. 1 (default) on, exact 0 off.
 	"IEC_TIMED_ALIGN",
+	// K532: a masked CIA2 timer whose ICR the program polls keeps
+	// instruction-exact ticks (Mario). 1 (default) on, exact 0 off.
+	"CIA2_POLL_FINE",
 };
 
 // A missing comma between two entries concatenates the literals, silently
@@ -421,6 +424,7 @@ extern int cfgMirrorBackPriority;	// K522, default 1
 extern int cfgIECScreenThrough;		// K526, default 1
 extern int cfgCIA1ReadConfirm;		// K527, default 1
 extern int cfgRAMDump;				// K528, default 0
+extern int cfgCIA2PollFine;		// K532, default 1
 extern int cfgIECTimedAlign;		// K529, default 1
 extern int cfgIRQRingDetail;	// K520, default 0
 

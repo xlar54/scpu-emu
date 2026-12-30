@@ -213,12 +213,26 @@ public:
 	// opportunity.
 	u32 flushRangeUpTo( u32 base, u32 len, u32 maxBytes,
 	                    bool stageMapRefresh = true );
-	u32 deliverRange( u32 base, u32 len, u32 maxBytes ) override
+	// K533 (CODEX K526 review): the K526 form went through flushRangeUpTo,
+	// which rotates the whole FIFO looking for the range (32770 entries
+	// examined in the review's probe) and delivered the OLDEST two cells, not
+	// necessarily the one just written. This is one bus write of that very
+	// cell, through the same physical map and value translation as any other
+	// delivery. Its queue entry is left alone: delivering it again later is
+	// the same value or a newer one.
+	u32 deliverCell( u16 addr, u8 value ) override
 	{
-		// flushRangeUpTo reports what is LEFT; this reports what went out.
-		const u32 before = pending();
-		const u32 after = flushRangeUpTo( base, len, maxBytes, true );
-		return before > after ? before - after : 0;
+		syncPhysicalMapGeneration();
+		if ( !m_Bus || !m_DeliveryEnabled || !shouldMirror( addr ) )
+			return 0;
+		bool deliver = true;
+		const u16 physical = physicalAddress( addr, deliver );
+		if ( !deliver )
+			return 0;
+		m_Burst[ 0 ].addr  = physical;
+		m_Burst[ 0 ].value = deliverValue( addr, value );
+		m_Bus->writeBurst( m_Burst, 1 );
+		return 1;
 	}
 	bool hasPendingInRange( u32 base, u32 len,
 	                       bool includeMapRefresh = true ) const;

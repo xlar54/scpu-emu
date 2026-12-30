@@ -260,7 +260,19 @@ void CC64Memory::cia2RecomputeNMIState()
 	// wrong about which sources exist.
 	m_CIA2NMIOwned = m_NMIRetimeEnable
 	              && ( m_CIA2ICRMask & 0x03 ) != 0
-	              && ( m_CIA2ICRMask & 0x1C ) == 0;
+	              && ( m_CIA2ICRMask & 0x1C ) == 0
+	              // K533 (CODEX core review): and only for a source this model
+	              // can actually produce -- PHI2-clocked, with a deadline, a
+	              // pending arm or a known pending underflow. CNT/cascade modes
+	              // and a stopped timer fall back to the physical line.
+	              && ( !( m_CIA2ICRMask & 0x01 )
+	                   || ( !( m_CIA2TACR & 0x20 )
+	                        && ( m_CIA2TADeadline || ( m_CIA2ArmPending & 1 )
+	                             || ( m_CIA2ICRPending & 1 ) ) ) )
+	              && ( !( m_CIA2ICRMask & 0x02 )
+	                   || ( !( m_CIA2TBCR & 0x60 )
+	                        && ( m_CIA2TBDeadline || ( m_CIA2ArmPending & 2 )
+	                             || ( m_CIA2ICRPending & 2 ) ) ) );
 	syncFineTicks();		// K521: m_CIA2NMIDeadline / m_CIA2ArmPending changed
 }
 
@@ -569,6 +581,7 @@ void CC64Memory::reset()
 	m_CIA2ICRMask = 0;
 	m_CIA2TACR = m_CIA2TBCR = 0;
 	m_CIA2TALatch = m_CIA2TBLatch = 0xFFFF;
+	m_CIA2ICRPolled = false;
 	m_CIA2ICRPending = 0;
 	m_CIA2ArmPending = 0;
 	m_BusEventCount = 0;
@@ -693,9 +706,12 @@ void CC64Memory::mirrorRamWriteAccepted( u16 a, u8 v )
 		// still wait for a quiet bus.
 		if ( m_IECActivityCycles && m_IECScreenThrough )
 		{
+			// K533: text modes only -- in bitmap mode this matrix is colour
+			// data for a picture whose pixels are still waiting.
 			const u32 sb = activeScreenBase();
-			if ( sb < 0x10000 && (u32)a - sb < 1000u )
-				m_IECScreenThroughBytes += m_Mirror->deliverRange( sb, 1000, 2 );
+			if ( sb < 0x10000 && (u32)a - sb < 1000u
+			     && !( m_VICRegShadow[ 0x11 ] & 0x20 ) )
+				m_IECScreenThroughBytes += m_Mirror->deliverCell( a, v );
 		}
 	}
 }
@@ -1944,8 +1960,33 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 				// (already performed above) cleared the chip; drop the
 				// synthetic level and pending bits so the next underflow is
 				// a fresh edge.
+				// K533 (CODEX core review): the core must SEE the level drop, or
+				// the next synthetic edge arrives on a line it still believes
+				// high and is lost for good. Forced only when there was a level
+				// to drop: a program polling a masked ICR (Mario) must not pay
+				// a pin sample per poll.
+				const bool hadLevel = m_SynthNMIActive || m_CachedNMI;
 				m_SynthNMIActive = false;
 				m_CIA2ICRPending = 0;
+				cia2RecomputeNMIState();
+				if ( hadLevel && m_PacingCheckCycles > 1 )
+				{
+					m_IRQResampleDue = true;
+					m_FineTicks = 1;
+					m_IntCredit = 0xFFFFF;
+				}
+				// K532: see m_CIA2ICRPolled.
+				if ( m_CIA2PollFine )
+				{
+					m_CIA2ICRPollReads++;
+					m_CIA2ICRReadAt = m_EmuCycles;
+					if ( !m_CIA2ICRPolled )
+					{
+						m_CIA2ICRPolled = true;
+						m_CIA2ICRPollArms++;
+						if ( m_CIA2NMIDeadline ) m_FineTicks = 1;
+					}
+				}
 			}
 			return v;
 		}
