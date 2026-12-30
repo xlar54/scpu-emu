@@ -698,7 +698,13 @@ u32 CWriteBuffer::flushSelectedChunk( u32 maxBytes, bool deferHot,
 	{
 		const u16 a = s_BurstGuest[ i ];
 		m_Dirty[ a >> 6 ] &= ~( 1ULL << ( a & 63 ) );
-		m_Synced[ a >> 6 ] |= 1ULL << ( a & 63 );
+		// An older accepted value can survive a newer policy-skipped write.
+		// Only claim synchronization when this delivery matches current SRAM.
+		const u64 bit = 1ULL << ( a & 63 );
+		if ( m_RAM && m_PendingValue[ a ] == m_RAM[ a ] )
+			m_Synced[ a >> 6 ] |= bit;
+		else
+			m_Synced[ a >> 6 ] &= ~bit;
 	}
 	m_QueueGeneration++;
 	m_NoProgressValid = false;

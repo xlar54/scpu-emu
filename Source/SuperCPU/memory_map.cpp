@@ -57,7 +57,12 @@ u8 CSuperCPUMemoryMap::readBank1Port( u16 offset )
 
 void CSuperCPUMemoryMap::writeBank1Port( u16 offset, u8 value )
 {
-	if ( m_Bank0 ) m_Bank0->m_RAM[ offset ] = value;
+	if ( m_Bank0 )
+	{
+		if ( m_Bank0->m_Mirror )
+			m_Bank0->m_Mirror->onUnmirroredShadowWrite( offset );
+		m_Bank0->m_RAM[ offset ] = value;
+	}
 }
 
 // ---------------------------------------------------------------------------

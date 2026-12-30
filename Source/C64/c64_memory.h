@@ -54,6 +54,8 @@ public:
 	// The SuperCPU uses this to model its one-deep posted write buffer; skipped
 	// and same-value-eliminated writes do not occupy that hardware buffer.
 	virtual bool onRamWrite( u16 addr, u8 value ) = 0;
+	// A raw SRAM alias can change shadow RAM without mirroring or port effects.
+	virtual void onUnmirroredShadowWrite( u16 addr ) { (void)addr; }
 
 	// --- THE MIRROR FLOOR: an inline necessary condition for onRamWrite ---
 	//

@@ -119,6 +119,10 @@ public:
 
 	// --- IMirrorSink ------------------------------------------------------
 	bool onRamWrite( u16 addr, u8 value ) override;
+	void onUnmirroredShadowWrite( u16 addr ) override
+	{
+		m_Synced[ addr >> 6 ] &= ~( 1ULL << ( addr & 63 ) );
+	}
 	void onVICMapChanged( u32 screenBase, u32 graphicsBase,
 	                     u32 graphicsLength ) override;
 

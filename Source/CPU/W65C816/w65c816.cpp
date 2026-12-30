@@ -993,7 +993,10 @@ u32 CW65C816::stepInner()
 		m_P = pull8();
 		applyE();
 		break;
-	case 0xAB: m_DBR = pull8(); setZN8( m_DBR ); break;						// PLB
+	// K534: PLB is a "new"-class pull as well. In emulation mode with S=$01FF
+	// the silicon reads $0200 and only then puts S back in page 1; pull8()
+	// wrapped first and read $0100 (SingleStepTests ab.e, 10 of 3000).
+	case 0xAB: m_DBR = pull8New(); setZN8( m_DBR ); applyE(); break;				// PLB
 
 	// "new" class: a full 16-bit stack pointer even in emulation mode, so these
 	// run off the bottom of page 1 rather than wrapping inside it.
