@@ -2783,6 +2783,10 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 	// was the over-arm. latch/ddra are printed because an over-arm capture is
 	// only actionable with the CIA2 output state that produced it: bit 4 or 5
 	// set there means the guest was pulling CLK or DATA down itself.
+	scpuLineText( dst, capacity, length, "iecscreen: through=" );
+	scpuLineDecimal64( dst, capacity, length,
+	                   superCPU.memory().m_IECScreenThroughBytes );
+	scpuLineText( dst, capacity, length, "\r\n" );
 	scpuLineText( dst, capacity, length, "iecwin: mode=" );
 	scpuLineDecimal( dst, capacity, length,
 	                 (int)superCPU.memory().m_IECWindowMode );
@@ -3935,6 +3939,7 @@ void scpuBootRun( CLogger *logger )
 	superCPU.setMirrorIRQYield( cfgMirrorIRQYield != 0 );
 	superCPU.setMirrorActiveAhead( cfgMirrorActiveAhead != 0 );
 	superCPU.memory().m_BackPriorityEnable = ( cfgMirrorBackPriority != 0 );	// K522
+	superCPU.memory().m_IECScreenThrough = ( cfgIECScreenThrough != 0 );	// K526
 	logger->Write( "SCPU", LogNotice,
 	               "mirror in-picture: chunk=%d irq-yield=%s active-ahead=%s",
 	               cfgMirrorDisplayChunk,

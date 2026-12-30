@@ -213,6 +213,13 @@ public:
 	// opportunity.
 	u32 flushRangeUpTo( u32 base, u32 len, u32 maxBytes,
 	                    bool stageMapRefresh = true );
+	u32 deliverRange( u32 base, u32 len, u32 maxBytes ) override
+	{
+		// flushRangeUpTo reports what is LEFT; this reports what went out.
+		const u32 before = pending();
+		const u32 after = flushRangeUpTo( base, len, maxBytes, true );
+		return before > after ? before - after : 0;
+	}
 	bool hasPendingInRange( u32 base, u32 len,
 	                       bool includeMapRefresh = true ) const;
 	bool hasDeferredMapRefresh() const { return pendingMapRefreshBytes() != 0; }

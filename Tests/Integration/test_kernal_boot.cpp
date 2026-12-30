@@ -3187,3 +3187,53 @@ TEST( integration_masked_cia2_timer_does_not_force_fine_ticks )
 	CHECK( !m.fineTicksRequired() );
 	CHECK( !m.fineTicksFlag() );
 }
+
+// K526: a loader that keeps the serial bus busy never had its screen output
+// delivered, because every flush site waits for a quiet bus.
+TEST( integration_text_screen_write_goes_through_during_a_serial_transaction )
+{
+	CHostBus bus;
+	CSuperCPU scpu;
+	u8 basic[ C64_BASIC_SIZE ] = {};
+	u8 kernal[ C64_KERNAL_SIZE ] = {};
+	kernal[ 0x1FFC ] = 0x00;
+	kernal[ 0x1FFD ] = 0xE0;
+	scpu.setBasicROM( basic );
+	scpu.setKernalROM( kernal );
+	CHECK( scpu.init( &bus, SCPU_CORE_6502, 0 ) );
+	scpu.writeBuffer().setOptMode( SCPU_OPT_NONE );
+	CC64Memory &m = scpu.memory();
+	m.write8( 0xDD02, 0x3F );
+	m.write8( 0xDD00, 0x07 );		// VIC bank 0
+	m.write8( 0xD018, 0x14 );		// matrix at $0400
+	// Seeding CIA2 from an unknown state arms the window once; let it expire.
+	for ( u32 i = 0; i < 40 && m.iecBusActive(); i++ ) m.tickFast( 100 );
+	CHECK( !m.iecBusActive() );
+	scpu.writeBuffer().flush();
+	CHECK_EQ( m.activeScreenBase(), 0x0400u );
+	const u64 throughBefore = m.m_IECScreenThroughBytes;
+
+	// Quiet bus: the write is queued, as always.
+	m.write8( 0x0450, 0x31 );
+	CHECK_EQ( scpu.writeBuffer().pending(), 1u );
+	scpu.writeBuffer().flush();
+
+	// Transaction open: a text-matrix write is on the bus before write8 returns.
+	m.write8( 0xDD00, 0x0F );		// ATN asserted: opens the window
+	CHECK( m.iecBusActive() );
+	m.write8( 0x0451, 0x32 );
+	CHECK_EQ( scpu.writeBuffer().pending(), 0u );
+	CHECK_EQ( bus.m_Memory[ 0x0451 ], 0x32 );
+	CHECK_EQ( m.m_IECScreenThroughBytes, throughBefore + 1 );
+
+	// Anything outside the matrix still waits.
+	m.write8( 0x2000, 0x55 );
+	CHECK_EQ( scpu.writeBuffer().pending(), 1u );
+	CHECK( bus.m_Memory[ 0x2000 ] != 0x55 );
+
+	// And the key switches it off.
+	m.m_IECScreenThrough = false;
+	m.write8( 0x0452, 0x33 );
+	CHECK_EQ( scpu.writeBuffer().pending(), 2u );
+	CHECK( bus.m_Memory[ 0x0452 ] != 0x33 );
+}

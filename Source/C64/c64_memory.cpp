@@ -678,7 +678,26 @@ void CC64Memory::noteVSPRasterAnchor( u8 raster )
 void CC64Memory::mirrorRamWriteAccepted( u16 a, u8 v )
 {
 	if ( m_Mirror->onRamWrite( a, v ) )
+	{
 		noteMirrorWrite();
+		// K526: every flush site is gated on !iecBusActive(), so a loader that
+		// keeps the serial bus busy from start to finish never got one byte of
+		// its own screen output delivered -- Wolfenstein 3D's "bytes loaded"
+		// counter sat frozen on the real VIC while the shadow counted. A real
+		// SuperCPU completes a mirrored write in the C64 cycle after it. So a
+		// write into the ACTIVE TEXT MATRIX made while the window is open goes
+		// out now: two bytes at most, so an older owed cell converges with it.
+		// The guest is by definition between protocol events when it runs a
+		// screen store, and the stall is the same single bus write a loader's
+		// border flash already makes. Bitmap, charset and everything else
+		// still wait for a quiet bus.
+		if ( m_IECActivityCycles && m_IECScreenThrough )
+		{
+			const u32 sb = activeScreenBase();
+			if ( sb < 0x10000 && (u32)a - sb < 1000u )
+				m_IECScreenThroughBytes += m_Mirror->deliverRange( sb, 1000, 2 );
+		}
+	}
 }
 
 // WHEN A $D011 READ MAY SKIP THE BUS (K500). Inside the raster window the

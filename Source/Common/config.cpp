@@ -134,6 +134,7 @@ int cfgMirrorActiveAhead = 1;
 int cfgBAWriteGrace = 1;
 int cfgIRQRingDetail = 0;
 int cfgMirrorBackPriority = 1;
+int cfgIECScreenThrough = 1;
 
 char cfg[ 65536 ];
 
@@ -187,6 +188,7 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	cfgBAWriteGrace = 1;
 	cfgIRQRingDetail = 0;
 	cfgMirrorBackPriority = 1;
+	cfgIECScreenThrough = 1;
 
 	// Leave a byte spare so cfg is always NUL-terminated for the line scanner.
 	if ( !readFile( logger, DRIVE, FILENAME, (u8*)cfg, &cfgBytes, sizeof( cfg ) - 1 ) )
@@ -232,6 +234,7 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	bool baWriteGraceSeen = false;
 	bool irqRingDetailSeen = false;
 	bool backPrioritySeen = false;
+	bool iecScreenSeen = false;
 
 	while ( *cfgPos != 0 )
 	{
@@ -291,6 +294,7 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 						if ( i == 60 ) baWriteGraceSeen = true;
 						if ( i == 61 ) irqRingDetailSeen = true;
 						if ( i == 62 ) backPrioritySeen = true;
+						if ( i == 63 ) iecScreenSeen = true;
 						while ( *ptr == '\t' || *ptr == ' ' ) ptr++;
 					#ifdef DEBUG_OUT
 						logger->Write( "RaspiMenu", LogNotice, "  %s >%d< (%s)", timingNames[ i ], timingValues[ i ], ptr );
@@ -532,6 +536,8 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 		cfgIRQRingDetail = ( timingValues[ 61 ] == 1 ) ? 1 : 0;
 	if ( backPrioritySeen )
 		cfgMirrorBackPriority = ( timingValues[ 62 ] == 0 ) ? 0 : 1;
+	if ( iecScreenSeen )
+		cfgIECScreenThrough = ( timingValues[ 63 ] == 0 ) ? 0 : 1;
 
 	return 1;
 }

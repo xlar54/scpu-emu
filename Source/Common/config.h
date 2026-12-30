@@ -29,7 +29,7 @@
 #define _config_h
 
 
-#define TIMING_NAMES 63
+#define TIMING_NAMES 64
 const char timingNames[][32] = {
 	"WAIT_FOR_SIGNALS", 
 	"WAIT_CYCLE_READ", 
@@ -262,6 +262,10 @@ const char timingNames[][32] = {
 	// K522: flush the buffer a double-buffered program flipped away from
 	// ahead of general mirror traffic. 1 (default) on, exact 0 off.
 	"MIRROR_BACK_PRIORITY",
+	// K526: while a serial transaction suppresses mirror flushing, deliver a
+	// text-screen write at the moment the guest makes it, so a loader's
+	// progress display reaches the real screen. 1 (default) on, exact 0 off.
+	"IEC_SCREEN_THROUGH",
 };
 
 // A missing comma between two entries concatenates the literals, silently
@@ -405,6 +409,7 @@ extern int cfgMirrorActiveAhead;	// default 1
 // K514 write grace window; see BA_WRITE_GRACE in the names table. Default 1.
 extern int cfgBAWriteGrace;
 extern int cfgMirrorBackPriority;	// K522, default 1
+extern int cfgIECScreenThrough;		// K526, default 1
 extern int cfgIRQRingDetail;	// K520, default 0
 
 #define SCPU_CFG_DIAG_MINIMAL_DEFAULT 0

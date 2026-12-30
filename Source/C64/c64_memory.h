@@ -120,6 +120,10 @@ public:
 	u64 m_MirrorFloorSkipped = 0;
 	virtual void flush() = 0;
 	virtual u32  pendingBytes() { return 0; }
+	// K526: deliver up to maxBytes of what is pending in [base,base+len) NOW,
+	// leaving the rest of the queue alone. Returns bytes delivered.
+	virtual u32  deliverRange( u32 base, u32 len, u32 maxBytes )
+	{ (void)base; (void)len; (void)maxBytes; return 0; }
 	// The physical VIC backing map changed after a $D011/$D018/$DD00 write.
 	// Implementations may re-queue the newly selected guest-shadow regions;
 	// timing-only or test sinks can ignore it.
@@ -2001,6 +2005,7 @@ public:
 
 		// K521: this tick's own countdowns and clears are done; re-derive.
 		if ( m_FineTicks ) syncFineTicks();
+		else if ( m_CIA2NMIDeadline && cia2DeadlineNear() ) m_FineTicks = 1;	// K526
 
 		if ( m_HostPerEmuQ16 == 0 || !m_C64 )
 			return;
@@ -2122,6 +2127,12 @@ public:
 	// IEC code depends on the real-time spacing between individual
 	// instructions even when CMD selected slow mode itself (and therefore the
 	// automatic throttle timer is not armed).
+	// More guest cycles than one batch can advance m_EmuCycles by, I/O stretch
+	// included: eight instructions of at most 9 cycles, each of whose accesses
+	// can add up to two C64 cycles of stretch at 20 per C64 cycle.
+	static const u64 SCPU_CIA2_DEADLINE_NEAR = 512;
+	bool cia2DeadlineNear() const
+	{ return m_CIA2NMIDeadline <= m_EmuCycles + SCPU_CIA2_DEADLINE_NEAR; }
 	bool fineTicksRequired() const
 	{
 		// m_IRQResampleDue is the ONE-SHOT ARMED BY A $D019/$D01A WRITE: it ends
@@ -2142,7 +2153,14 @@ public:
 		    // $DD04 as a random number -- only latches an ICR bit, and the
 		    // per-batch deadline check in refreshInterruptsIfDue does that.
 		    // Before this the whole game ran on fine ticks, permanently.
-		    || ( m_CIA2NMIDeadline != 0 && m_CIA2NMIOwned )
+		    // K526 (CODEX, CHT 2026-12-30 04:17): but a masked deadline must
+		    // not be CROSSED inside a batch either -- the model would latch
+		    // the underflow at the batch's tick, after a guest ICR read, stop
+		    // or re-arm that should have come after it. So the last stretch
+		    // before every underflow runs on fine ticks, exactly as before
+		    // K525; tickFast raises the flag when the deadline comes in range.
+		    || ( m_CIA2NMIDeadline != 0
+		         && ( m_CIA2NMIOwned || cia2DeadlineNear() ) )
 		    || m_CIA2ArmPending != 0
 		    || ( m_SelectedEmulatedHz != 0
 		         && m_SelectedEmulatedHz <= 1000000u );
@@ -3532,6 +3550,9 @@ public:
 	u32  m_D018SplitHold = 0;
 	u32  m_BankSplitHold = 0;
 	bool m_BackPriorityEnable = true;
+	// K526, config IEC_SCREEN_THROUGH: see mirrorRamWriteAccepted.
+	bool m_IECScreenThrough = true;
+	u64  m_IECScreenThroughBytes = 0;
 	u64  m_BackPriorityBytes = 0;
 	u64  m_BankFlips = 0;
 	u64  m_CharsetHeldBytes = 0;
