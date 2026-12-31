@@ -219,12 +219,76 @@ TEST( map_simm_configuration_changes_decode_and_page_timing )
 	regs.ioWrite( SCPU_REG_SIMM_CONFIG, 0 );	// 1MB, 2KB rows
 	CHECK_EQ( f.simm.config() & 7, 0 );
 
-	f.simm.write( 0x000123, 0x5A );
-	CHECK_EQ( f.simm.read( 0x100123 ), 0x5A );	// configured decode aliases
 	CHECK_EQ( f.simm.accessPenaltyHalfCycles( 0x002000, false ), 5u );
 	CHECK_EQ( f.simm.accessPenaltyHalfCycles( 0x002004, false ), 0u );
 	CHECK_EQ( f.simm.accessPenaltyHalfCycles( 0x002100, false ), 2u );
 	CHECK_EQ( f.simm.accessPenaltyHalfCycles( 0x004000, true ), 4u );
+}
+
+// K536: the decode a real v2 card with 16MB performs under each $D078 value,
+// measured with Tools/hwprobe/simmprobe.asm and simmprobe2.asm (2026-12-30).
+// Every expectation below is a cell that answered on the hardware.
+TEST( map_simm_decode_matches_the_real_card )
+{
+	MapFixture f( SCPU_SIMM_16MB );
+	CSuperCPURegisters regs;
+	f.bank0.setIOInterceptor( &regs );
+	regs.attachFastRAM( &f.simm );
+	regs.reset();
+	regs.ioWrite( SCPU_REG_HWREGS_ENABLE, 0 );
+	u8 *raw = f.simm.raw();
+	// Tag every probed cell with something unique: (cell * 7 + 1) & $FF | $80.
+	struct Case { u8 cfg; u32 addr; u32 cell; };
+	static const Case cases[] = {
+		{ 4, 0x021923, 0x021923 }, { 4, 0x800123, 0x800123 }, { 4, 0xF62023, 0x002023 },
+		{ 5, 0x800123, 0x000123 }, { 6, 0xF1E2D3, 0x71E2D3 }, { 7, 0x821000, 0x021000 },
+		{ 5, 0x021923, 0x021923 }, { 7, 0xF61000, 0x001000 },
+		{ 3, 0x021923, 0x821923 }, { 3, 0x800123, 0x000123 }, { 3, 0x821000, 0x821000 },
+		{ 3, 0xF01000, 0xF01000 }, { 3, 0x0A0800, 0x0A0800 }, { 3, 0xF61000, 0x801000 },
+		{ 3, 0x3F1800, 0xBF1800 },
+		{ 2, 0x021000, 0x821000 }, { 2, 0x7F0800, 0x7F0800 }, { 2, 0xF61800, 0x801800 },
+		{ 1, 0x3F1800, 0xBF1800 }, { 1, 0x200000, 0x200000 }, { 1, 0x123456, 0x923456 },
+		{ 0, 0x020800, 0x220800 }, { 0, 0x021000, 0x821000 }, { 0, 0x021800, 0xA21800 },
+		{ 0, 0x020400, 0x020400 }, { 0, 0x0F1800, 0xAF1800 }, { 0, 0x03A5C7, 0x03A5C7 },
+		{ 0, 0xF60800, 0x200800 }, { 0, 0xF61000, 0x801000 }, { 0, 0xF61800, 0xA01800 },
+		{ 0, 0xF62023, 0x002023 },
+	};
+	for ( u32 i = 0; i < sizeof( cases ) / sizeof( cases[ 0 ] ); i++ )
+	{
+		const Case &c = cases[ i ];
+		regs.ioWrite( SCPU_REG_SIMM_CONFIG, c.cfg );
+		const u8 tag = (u8)( 0x80 | ( i + 1 ) );
+		raw[ c.cell ] = tag;
+		CHECK_EQ( f.map.read8( c.addr ), tag );		// the read looks there
+		f.map.write8( c.addr, (u8)~tag );			// and the write lands there
+		CHECK_EQ( raw[ c.cell ], (u8)~tag );
+		raw[ c.cell ] = 0;
+	}
+
+	// Outside the aperture: the read returns the cell after the last one that
+	// answered, a write is dropped and is what the next open read returns.
+	static const struct { u8 cfg; u32 inside, outside; } open[] = {
+		{ 0, 0x080000, 0x100000 }, { 0, 0x080000, 0x800000 },
+		{ 1, 0x200000, 0x400000 }, { 2, 0x400000, 0x800000 }, { 2, 0x400000, 0xF01000 },
+	};
+	for ( u32 i = 0; i < sizeof( open ) / sizeof( open[ 0 ] ); i++ )
+	{
+		regs.ioWrite( SCPU_REG_SIMM_CONFIG, open[ i ].cfg );
+		raw[ open[ i ].inside ] = 0x11;
+		raw[ open[ i ].inside + 1 ] = 0x22;
+		CHECK_EQ( f.map.read8( open[ i ].inside ), 0x11 );
+		CHECK_EQ( f.map.read8( open[ i ].outside ), 0x22 );
+		CHECK_EQ( f.map.read8( open[ i ].outside ), 0x22 );	// and it stays
+		f.map.write8( open[ i ].outside, 0x99 );
+		CHECK_EQ( f.map.read8( open[ i ].outside ), 0x99 );
+		CHECK_EQ( raw[ open[ i ].outside ], 0x00 );			// nothing was written
+		raw[ open[ i ].inside ] = raw[ open[ i ].inside + 1 ] = 0;
+	}
+
+	// Config 4 is the identity and nothing is open below the window.
+	regs.ioWrite( SCPU_REG_SIMM_CONFIG, 4 );
+	f.map.write8( 0xF1E2D3, 0x77 );
+	CHECK_EQ( raw[ 0xF1E2D3 ], 0x77 );
 }
 
 TEST( map_simm_window_writes_require_the_hardware_register_gate )
@@ -1204,6 +1268,118 @@ TEST( nmi_retime_stop_and_mask_clear_disarm )
 	f.armWinterGames();
 	f.mem.write8( 0xDD0D, 0x7F );	// mask cleared: source disabled
 	CHECK( !f.nmiAfter( 64 ) );
+}
+
+// K539 (CODEX core review): the counter is not the latch. STOP keeps the
+// remaining count and a plain START resumes it; only FORCE LOAD, a high-byte
+// write while stopped, or an underflow reload the counter.
+TEST( nmi_retime_plain_start_resumes_the_stopped_counter )
+{
+	RetimeFixture f;
+	f.mem.write8( 0xDD04, 0x63 );
+	f.mem.write8( 0xDD05, 0x00 );	// 100-cycle period
+	f.mem.write8( 0xDD0D, 0x81 );
+	f.mem.write8( 0xDD0E, 0x19 );	// one-shot, force load, start
+	f.mem.tickFast( 4 );
+	CHECK( !f.nmiAfter( 30 ) );
+	f.mem.write8( 0xDD0E, 0x08 );	// STOP: 34 of 100 consumed
+	f.mem.tickFast( 4 );
+	CHECK( !f.nmiAfter( 400 ) );	// a stopped timer does not count
+	f.mem.write8( 0xDD0E, 0x09 );	// plain START: 66 remain
+	f.mem.tickFast( 4 );
+	CHECK( !f.nmiAfter( 60 ) );
+	CHECK( f.nmiAfter( 10 ) );
+}
+
+TEST( nmi_retime_force_load_restarts_the_full_period )
+{
+	RetimeFixture f;
+	f.mem.write8( 0xDD04, 0x63 );
+	f.mem.write8( 0xDD05, 0x00 );
+	f.mem.write8( 0xDD0D, 0x81 );
+	f.mem.write8( 0xDD0E, 0x19 );
+	f.mem.tickFast( 4 );
+	CHECK( !f.nmiAfter( 30 ) );
+	f.mem.write8( 0xDD0E, 0x08 );
+	f.mem.tickFast( 4 );
+	f.mem.write8( 0xDD0E, 0x19 );	// FORCE LOAD: the full 100 again
+	f.mem.tickFast( 4 );
+	CHECK( !f.nmiAfter( 95 ) );
+	CHECK( f.nmiAfter( 10 ) );
+}
+
+TEST( nmi_retime_low_latch_byte_does_not_load_the_counter )
+{
+	RetimeFixture f;
+	f.mem.write8( 0xDD04, 0x63 );
+	f.mem.write8( 0xDD05, 0x00 );	// stopped high write: counter = 99
+	f.mem.write8( 0xDD04, 0x09 );	// latch 9, counter still 99
+	f.mem.write8( 0xDD0D, 0x81 );
+	f.mem.write8( 0xDD0E, 0x09 );	// plain START
+	f.mem.tickFast( 4 );
+	CHECK( !f.nmiAfter( 95 ) );
+	CHECK( f.nmiAfter( 10 ) );
+}
+
+// K542: review with a reference 6526 on the host bus.
+TEST( nmi_retime_mask_clear_does_not_release_the_line )
+{
+	RetimeFixture f;
+	f.armWinterGames();
+	CHECK( f.nmiAfter( 25 ) );		// NMI asserted, never acknowledged
+	f.mem.write8( 0xDD0D, 0x7F );	// mask cleared: IR is a latch, line stays low
+	CHECK( f.nmiAfter( 4 ) );
+	f.mem.read8( 0xDD0D );			// only the ICR read releases it
+	CHECK( !f.nmiAfter( 4 ) );
+}
+
+TEST( nmi_retime_short_continuous_timer_does_not_fall_behind )
+{
+	RetimeFixture f;
+	f.mem.write8( 0xDD04, 0x00 );
+	f.mem.write8( 0xDD05, 0x00 );	// period 1: the "disable RESTORE" setup
+	f.mem.write8( 0xDD0E, 0x11 );
+	f.mem.tickFast( 4 );
+	for ( int i = 0; i < 2000; i++ )
+		(void)f.nmiAfter( 4 );
+	// One period per call left the deadline thousands of cycles in the past.
+	CHECK( f.mem.m_CIA2TADeadline > f.mem.m_EmuCycles );
+}
+
+TEST( nmi_retime_ack_swallows_an_underflow_inside_the_reading_instruction )
+{
+	RetimeFixture f;
+	f.mem.write8( 0xDD0D, 0x7F );
+	f.mem.write8( 0xDD04, 0x63 );
+	f.mem.write8( 0xDD05, 0x00 );	// 100-cycle period, masked
+	f.mem.write8( 0xDD0E, 0x11 );
+	f.mem.tickFast( 4 );
+	(void)f.nmiAfter( 98 );			// underflow due 2 cycles from now
+	f.mem.read8( 0xDD0D );			// LDA $DD0D: its last cycle is past it
+	f.mem.tickFast( 4 );
+	f.mem.write8( 0xDD0D, 0x81 );	// enable: the chip has nothing pending
+	CHECK( !f.nmiAfter( 4 ) );
+	CHECK( !f.nmiAfter( 80 ) );
+	CHECK( f.nmiAfter( 20 ) );		// the next real underflow
+}
+
+TEST( nmi_retime_unseen_pending_bit_refuses_ownership )
+{
+	RetimeFixture f;
+	f.mem.write8( 0xDD04, 0x31 );
+	f.mem.write8( 0xDD05, 0x00 );
+	f.mem.write8( 0xDD0E, 0x31 );	// started on CNT pulses: unmodelled
+	f.mem.tickFast( 4 );
+	f.mem.write8( 0xDD0E, 0x11 );	// back on PHI2 with a known count
+	f.mem.tickFast( 4 );
+	f.mem.write8( 0xDD0D, 0x81 );
+	f.bus.m_NMI = true;				// the chip had a flag latched all along
+	CHECK( f.nmiAfter( 4 ) );		// delivered from the physical line
+	f.bus.m_NMI = false;
+	f.mem.read8( 0xDD0D );			// the read clears the chip: owned again
+	f.mem.tickFast( 4 );
+	f.bus.m_NMI = true;				// early physical edge is filtered now
+	CHECK( !f.nmiAfter( 4 ) );
 }
 
 TEST( nmi_retime_continuous_mode_fires_every_period )

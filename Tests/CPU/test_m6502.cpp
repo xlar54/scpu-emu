@@ -385,3 +385,63 @@ TEST( m6502_rmw_dummy_write_can_be_suppressed_for_65816 )
 	CHECK_EQ( lb.n, 1 );					// one write, not two
 	CHECK_EQ( lb.mem[ 0x3000 ], 0x42 );
 }
+
+// K550 (CODEX review): CLI, SEI and PLP change I after that instruction's
+// interrupt poll, so the NEXT instruction still runs under the old mask. The
+// 65816 numbers were measured on a real SuperCPU (K543: T1 02 20 / T2 02 24);
+// the NMOS part behaves the same way.
+TEST( m6502_cli_takes_a_pending_irq_one_instruction_late )
+{
+	const u8 code[] = { 0x58, 0xE8, 0xE8 };		// CLI / INX / INX
+	Fixture f( code, sizeof( code ) );
+	f.bus.m_Mem[ 0xFFFE ] = 0x00;
+	f.bus.m_Mem[ 0xFFFF ] = 0x40;
+	f.bus.m_IRQ = true;
+	f.cpu.step();								// CLI
+	CHECK( !f.cpu.irqEnabled() );				// the next boundary still uses I=1
+	f.cpu.step();								// INX runs
+	CHECK_EQ( f.cpu.m_X, 1 );
+	CHECK_EQ( f.cpu.m_PC, 0x0202 );
+	CHECK( f.cpu.irqEnabled() );
+	f.cpu.step();								// now the interrupt
+	CHECK_EQ( f.cpu.m_PC, 0x4000 );
+	CHECK_EQ( f.cpu.m_X, 1 );
+	CHECK_EQ( f.bus.m_Mem[ 0x01FC ], 0x02 );	// stacked return low: label+2
+}
+
+TEST( m6502_sei_after_cli_is_interrupted_with_i_already_set )
+{
+	const u8 code[] = { 0x58, 0x78, 0xEA };		// CLI / SEI / NOP
+	Fixture f( code, sizeof( code ) );
+	f.bus.m_Mem[ 0xFFFE ] = 0x00;
+	f.bus.m_Mem[ 0xFFFF ] = 0x40;
+	f.bus.m_IRQ = true;
+	f.cpu.step();								// CLI
+	f.cpu.step();								// SEI executes (polled with I=1)
+	CHECK_EQ( f.cpu.m_PC, 0x0202 );
+	f.cpu.step();								// polled with the OLD I=0: taken
+	CHECK_EQ( f.cpu.m_PC, 0x4000 );
+	CHECK_EQ( f.bus.m_Mem[ 0x01FB ] & 0x04, 0x04 );	// stacked P has I set
+}
+
+TEST( m6502_plp_clearing_i_has_the_same_delay_and_rti_has_none )
+{
+	// PHP-style byte with I clear on the stack, then PLP / INX.
+	const u8 code[] = { 0xA9, 0x20, 0x48, 0x28, 0xE8, 0xE8 };	// LDA #$20 / PHA / PLP / INX / INX
+	Fixture f( code, sizeof( code ) );
+	f.bus.m_Mem[ 0xFFFE ] = 0x00;
+	f.bus.m_Mem[ 0xFFFF ] = 0x40;
+	f.bus.m_Mem[ 0x4000 ] = 0x40;				// RTI
+	f.cpu.step(); f.cpu.step();
+	f.bus.m_IRQ = true;
+	f.cpu.step();								// PLP: I 1 -> 0
+	f.cpu.step();								// INX still runs
+	CHECK_EQ( f.cpu.m_X, 1 );
+	f.cpu.step();								// IRQ taken
+	CHECK_EQ( f.cpu.m_PC, 0x4000 );
+	f.cpu.step();								// RTI restores I=0: no delay
+	CHECK_EQ( f.cpu.m_PC, 0x0205 );
+	f.cpu.step();								// so the interrupt is taken at once
+	CHECK_EQ( f.cpu.m_PC, 0x4000 );
+	CHECK_EQ( f.cpu.m_X, 1 );
+}

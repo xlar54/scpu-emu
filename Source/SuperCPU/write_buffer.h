@@ -119,6 +119,10 @@ public:
 
 	// --- IMirrorSink ------------------------------------------------------
 	bool onRamWrite( u16 addr, u8 value ) override;
+	bool allowImmediateRamWrite( u16 addr ) const override
+	{
+		return m_DeliveryEnabled && shouldMirror( addr );
+	}
 	void onUnmirroredShadowWrite( u16 addr ) override
 	{
 		m_Synced[ addr >> 6 ] &= ~( 1ULL << ( addr & 63 ) );

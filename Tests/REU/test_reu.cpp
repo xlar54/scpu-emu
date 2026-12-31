@@ -656,3 +656,139 @@ TEST( reu_absent_leaves_the_io_window_exactly_as_it_was )
 	CHECK_EQ( v, (u8)0x5A );
 	CHECK( !chain.ioWrite( 0xDF01, 0x90 ) );
 }
+
+// The machine reset must reach the fitted controller, not just the CPU and
+// C64 memory. Drive the public register path so the interceptor and FF00 hook
+// remain part of the regression.
+#include "../../Source/SuperCPU/supercpu.h"
+#include "../../Source/Bus/Host/host_bus.h"
+
+namespace {
+struct REUResetMachine {
+    CHostBus *bus;
+    CSuperCPU *machine;
+    bool initialized;
+    explicit REUResetMachine(SCPUCoreType core)
+        : bus(new CHostBus), machine(new CSuperCPU) {
+        bus->m_Memory[0xFFFC] = 0;
+        bus->m_Memory[0xFFFD] = 0xE0;
+        initialized = machine->init(bus, core, SCPU_SIMM_16MB, REUSIZE_512K);
+    }
+    ~REUResetMachine() { delete machine; delete bus; }
+    void program(u8 command) {
+        CC64Memory &mem = machine->memory();
+        mem.write8(0xDF02, 0); mem.write8(0xDF03, 0x20);
+        mem.write8(0xDF04, 0x34); mem.write8(0xDF05, 0x12); mem.write8(0xDF06, 0);
+        mem.write8(0xDF07, 1); mem.write8(0xDF08, 0);
+        mem.write8(0xDF09, 0xE0); mem.write8(0xDF0A, 0);
+        mem.write8(0xDF01, command);
+    }
+};
+}
+
+TEST( machine_reset_cancels_deferred_reu_transfer_and_preserves_expansion_ram )
+{
+    for (u32 core = SCPU_CORE_6502; core <= SCPU_CORE_65816; ++core) {
+        REUResetMachine f(static_cast<SCPUCoreType>(core));
+        CHECK(f.initialized);
+        if (!f.initialized) continue;
+        f.machine->reu().poke(0x1234, 0xC7);
+        f.program(0x81); // defer a fetch until the next write to FF00
+        const u64 before = f.machine->reu().transfers();
+        f.machine->reset();
+        CC64Memory &mem = f.machine->memory();
+        CHECK_EQ(mem.read8(0xDF01) & 0x80, 0);
+        CHECK_EQ(mem.read8(0xDF09) & 0xE0, 0);
+        mem.write8(0x2000, 0xA5);
+        mem.write8(0xFF00, 0);
+        CHECK_EQ(f.machine->reu().transfers(), before);
+        CHECK_EQ(mem.read8(0x2000), (u8)0xA5);
+        CHECK_EQ(f.machine->reu().peek(0x1234), (u8)0xC7);
+        // Reset must leave the adapter and host connection usable.
+        f.program(0x81);
+        mem.write8(0xFF00, 0);
+        CHECK_EQ(f.machine->reu().transfers(), before + 1);
+        CHECK_EQ(mem.read8(0x2000), (u8)0xC7);
+    }
+}
+
+TEST( machine_reset_clears_reu_event_status_and_registers )
+{
+    for (u32 core = SCPU_CORE_6502; core <= SCPU_CORE_65816; ++core) {
+        for (u32 fault = 0; fault < 2; ++fault) {
+            REUResetMachine f(static_cast<SCPUCoreType>(core));
+            CHECK(f.initialized);
+            if (!f.initialized) continue;
+            f.machine->reu().poke(0x1234, 0xC7);
+            f.program(fault ? 0x93 : 0x91); // verify fault or completed fetch
+            f.machine->reset();
+            CC64Memory &mem = f.machine->memory();
+            CHECK_EQ(mem.read8(0xDF00) & 0xE0, 0);
+            CHECK_EQ(mem.read8(0xDF09) & 0xE0, 0);
+            CHECK_EQ(mem.read8(0xDF02), (u8)0);
+            CHECK_EQ(mem.read8(0xDF03), (u8)0);
+            CHECK_EQ(f.machine->reu().peek(0x1234), (u8)0xC7);
+        }
+    }
+}
+
+// K550 (CODEX review): an enabled completion interrupt has to reach the CPU,
+// not just the status register, and reading $DF00 has to release it.
+TEST( machine_reu_completion_irq_reaches_the_cpu_and_status_read_releases_it )
+{
+    for (u32 core = SCPU_CORE_6502; core <= SCPU_CORE_65816; ++core) {
+        REUResetMachine f(static_cast<SCPUCoreType>(core));
+        CHECK(f.initialized);
+        if (!f.initialized) continue;
+        CC64Memory &mem = f.machine->memory();
+        f.machine->reu().poke(0x1234, 0xC7);
+        CHECK(!mem.irqFast());
+        f.program(0x91); // immediate fetch, IRQ enabled on end of block
+        CHECK_EQ(mem.read8(0x2000), (u8)0xC7);
+        CHECK(mem.irqFast());
+        CHECK(mem.irqAsserted());
+        CHECK_EQ(mem.read8(0xDF00) & 0x80, 0x80);
+        CHECK(!mem.irqFast());
+        // A reset with the interrupt pending releases the line as well.
+        f.program(0x91);
+        CHECK(mem.irqFast());
+        f.machine->reset();
+        CHECK(!mem.irqFast());
+    }
+}
+
+// K550 (CODEX review): REU DMA at $0000/$0001 is the RAM under the 6510 port.
+TEST( machine_reu_dma_at_the_cpu_port_addresses_does_not_touch_the_port )
+{
+    for (u32 core = SCPU_CORE_6502; core <= SCPU_CORE_65816; ++core) {
+        REUResetMachine f(static_cast<SCPUCoreType>(core));
+        CHECK(f.initialized);
+        if (!f.initialized) continue;
+        CC64Memory &mem = f.machine->memory();
+        mem.write8(0x0000, 0x2F); mem.write8(0x0001, 0x37);
+        const u8 ddr = mem.read8(0x0000), port = mem.read8(0x0001);
+        const u8 basic = mem.read8(0xA000);
+        // Seed the cells under the port, then stash two bytes from $0000.
+        mem.dmaWrite8(0x0000, 0xA1); mem.dmaWrite8(0x0001, 0xB2);
+        CHECK_EQ(mem.read8(0x0000), ddr);
+        CHECK_EQ(mem.read8(0x0001), port);
+        mem.write8(0xDF02, 0); mem.write8(0xDF03, 0);
+        mem.write8(0xDF04, 0x00); mem.write8(0xDF05, 0x30); mem.write8(0xDF06, 0);
+        mem.write8(0xDF07, 2); mem.write8(0xDF08, 0);
+        mem.write8(0xDF09, 0); mem.write8(0xDF0A, 0);
+        mem.write8(0xDF01, 0x90); // immediate stash
+        CHECK_EQ(f.machine->reu().peek(0x3000), (u8)0xA1);
+        CHECK_EQ(f.machine->reu().peek(0x3001), (u8)0xB2);
+        // Fetch $FF/$00 over $0000/$0001: the machine must not rebank.
+        f.machine->reu().poke(0x3000, 0xFF); f.machine->reu().poke(0x3001, 0x00);
+        mem.write8(0xDF02, 0); mem.write8(0xDF03, 0);
+        mem.write8(0xDF04, 0x00); mem.write8(0xDF05, 0x30); mem.write8(0xDF06, 0);
+        mem.write8(0xDF07, 2); mem.write8(0xDF08, 0);
+        mem.write8(0xDF01, 0x91); // immediate fetch
+        CHECK_EQ(mem.read8(0x0000), ddr);
+        CHECK_EQ(mem.read8(0x0001), port);
+        CHECK_EQ(mem.read8(0xA000), basic);
+        CHECK_EQ(mem.dmaRead8(0x0000), (u8)0xFF);
+        CHECK_EQ(mem.dmaRead8(0x0001), (u8)0x00);
+    }
+}

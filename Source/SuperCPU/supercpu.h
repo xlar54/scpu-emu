@@ -394,6 +394,12 @@ public:
 	bool m_MirrorActiveAhead = true;
 	void setMirrorDisplayChunk( u32 bytes ) { m_MirrorDisplayChunk = bytes < 1 ? 1 : ( bytes > 64 ? 64 : bytes ); }
 	void setMirrorIRQYield( bool on ) { m_MirrorIRQYield = on; }
+	// K544: per-opportunity byte cap while the guest polls the raster at
+	// turbo; 0 = off. See CC64Memory::takeTurboRasterReads.
+	u32 m_MirrorPollCap = 20;
+	u64 m_PollCapOpportunities = 0;
+	u64 m_PollHeavyUntil = 0;	// K549: frame until which the program counts as a raster poller
+	void setMirrorPollCap( u32 bytes ) { m_MirrorPollCap = bytes > 64 ? 64 : bytes; }
 	void setMirrorActiveAhead( bool on ) { m_MirrorActiveAhead = on; }
 	// How many consecutive opportunities may be skipped. Mario's window is
 	// about 62 C64 cycles against a 134-cycle slice, so a single deferral
@@ -518,6 +524,7 @@ private:
 	// The REU and the three pieces that connect it. The chain exists because
 	// CC64Memory holds a single IIOInterceptor and m_Registers already has it.
 	static void reuFF00Trampoline( void *context );
+	static void reuIRQTrampoline( void *context, bool level );
 	CREU                m_REU;
 	CREUInterceptor     m_REUInterceptor;
 	CREUMemoryHost      m_REUHost;

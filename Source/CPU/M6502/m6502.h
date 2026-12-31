@@ -59,7 +59,7 @@ public:
 	u32  step() override;
 	u64  run( u64 nCycles ) override;
 	void requestRunBreak() override { m_RunBreak = true; }
-	bool irqEnabled() const override { return ( m_P & 0x04 ) == 0; }
+	bool irqEnabled() const override { return ( ( m_IOldValid ? m_IOld : m_P ) & 0x04 ) == 0; }
 	u64  cycles() const override { return m_Cycles; }
 	scpu_addr_t pc() const override { return m_PC; }
 	u16  stackPointer() const override { return (u16)( 0x0100 | m_S ); }
@@ -94,6 +94,18 @@ private:
 	// held low does not re-trigger every instruction.
 	bool m_NMIPrevLevel;
 	bool m_NMIPending;
+
+	// K550: CLI, SEI and PLP change I during their last cycle, AFTER the
+	// interrupt poll for that instruction, so the instruction that follows
+	// them is still polled with the old I (NMOS 6502; measured for the 65816
+	// on a real SuperCPU, K543). RTI has no such delay. m_IOld is that old I
+	// and is used for exactly one boundary.
+	bool m_IOldValid;
+	u8   m_IOld;
+	inline void noteIChange( u8 oldP )
+	{
+		if ( ( oldP ^ m_P ) & 0x04 ) { m_IOldValid = true; m_IOld = (u8)( oldP & 0x04 ); }
+	}
 
 	// --- bus helpers ------------------------------------------------------
 	inline u8   rd( u16 a )            { return m_Bus->read8( a ); }

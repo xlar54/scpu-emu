@@ -139,6 +139,7 @@ int cfgCIA1ReadConfirm = 1;
 int cfgRAMDump = 0;
 int cfgIECTimedAlign = 1;
 int cfgCIA2PollFine = 1;
+int cfgMirrorPollCap = 20;
 
 char cfg[ 65536 ];
 
@@ -197,6 +198,7 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	cfgRAMDump = 0;
 	cfgIECTimedAlign = 1;
 	cfgCIA2PollFine = 1;
+	cfgMirrorPollCap = 20;
 
 	// Leave a byte spare so cfg is always NUL-terminated for the line scanner.
 	if ( !readFile( logger, DRIVE, FILENAME, (u8*)cfg, &cfgBytes, sizeof( cfg ) - 1 ) )
@@ -246,6 +248,7 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	bool cia1ConfirmSeen = false;
 	bool iecAlignSeen = false;
 	bool cia2PollSeen = false;
+	bool pollCapSeen = false;
 
 	while ( *cfgPos != 0 )
 	{
@@ -309,6 +312,7 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 						if ( i == 64 ) cia1ConfirmSeen = true;
 						if ( i == 66 ) iecAlignSeen = true;
 						if ( i == 67 ) cia2PollSeen = true;
+						if ( i == 68 ) pollCapSeen = true;
 						while ( *ptr == '\t' || *ptr == ' ' ) ptr++;
 					#ifdef DEBUG_OUT
 						logger->Write( "RaspiMenu", LogNotice, "  %s >%d< (%s)", timingNames[ i ], timingValues[ i ], ptr );
@@ -559,6 +563,8 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 		cfgIECTimedAlign = ( timingValues[ 66 ] == 0 ) ? 0 : 1;
 	if ( cia2PollSeen )
 		cfgCIA2PollFine = ( timingValues[ 67 ] == 0 ) ? 0 : 1;
+	if ( pollCapSeen )
+		cfgMirrorPollCap = timingValues[ 68 ] < 0 ? 0 : ( timingValues[ 68 ] > 64 ? 64 : timingValues[ 68 ] );
 
 	return 1;
 }

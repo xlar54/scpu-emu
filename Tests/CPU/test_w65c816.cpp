@@ -1090,6 +1090,61 @@ TEST( w65c816_wai_resumes_without_the_handler_when_irq_is_masked )
 	CHECK_EQ( f.cpu.m_PC, 0x0203 );
 }
 
+// K543: measured on the real SuperCPU with Tools/hwprobe/cliprobe.prg
+// (T1 02 20 / T2 02 24 / T3 02 20). With IRQ already low under I=1, the
+// instruction after a CLI or PLP still runs before the interrupt is taken,
+// and CLI/SEI takes it after the SEI with I=1 on the stack.
+TEST( w65c816_cli_delays_a_pending_irq_by_one_instruction )
+{
+	const u8 code[] = { 0x58, 0xE8, 0xE8 };		// CLI : INX : INX
+	W65Fixture f( code, sizeof( code ) );
+	s_Mem[ 0xFFFE ] = 0x00;
+	s_Mem[ 0xFFFF ] = 0xE0;
+	f.bus.m_IRQ = true;
+
+	f.cpu.step();				// CLI
+	f.cpu.step();				// the first INX still runs
+	CHECK_EQ( f.cpu.m_X, 1 );
+	CHECK_EQ( f.cpu.m_PC, 0x0202 );
+	f.cpu.step();				// now the IRQ
+	CHECK_EQ( f.cpu.m_PC, 0xE000 );
+	CHECK_EQ( s_Mem[ 0x0100 | ( ( f.cpu.m_S + 2 ) & 0xFF ) ], 0x02 );	// stacked return = label + 2
+}
+
+TEST( w65c816_cli_sei_takes_the_irq_after_the_sei )
+{
+	const u8 code[] = { 0x58, 0x78, 0xEA };		// CLI : SEI : NOP
+	W65Fixture f( code, sizeof( code ) );
+	s_Mem[ 0xFFFE ] = 0x00;
+	s_Mem[ 0xFFFF ] = 0xE0;
+	f.bus.m_IRQ = true;
+
+	f.cpu.step();				// CLI
+	f.cpu.step();				// SEI runs
+	CHECK_EQ( f.cpu.m_PC, 0x0202 );
+	f.cpu.step();				// IRQ taken although I is set
+	CHECK_EQ( f.cpu.m_PC, 0xE000 );
+	CHECK_EQ( s_Mem[ 0x0100 | ( ( f.cpu.m_S + 2 ) & 0xFF ) ], 0x02 );
+	CHECK( ( s_Mem[ 0x0100 | ( ( f.cpu.m_S + 1 ) & 0xFF ) ] & 0x04 ) != 0 );	// stacked P has I set
+}
+
+TEST( w65c816_plp_delays_a_pending_irq_by_one_instruction )
+{
+	const u8 code[] = { 0xA9, 0x20, 0x48, 0x28, 0xE8, 0xE8 };	// LDA #$20 : PHA : PLP : INX : INX
+	W65Fixture f( code, sizeof( code ) );
+	s_Mem[ 0xFFFE ] = 0x00;
+	s_Mem[ 0xFFFF ] = 0xE0;
+	f.bus.m_IRQ = true;
+
+	f.cpu.step(); f.cpu.step();
+	f.cpu.step();				// PLP clears I
+	f.cpu.step();				// the first INX still runs
+	CHECK_EQ( f.cpu.m_X, 1 );
+	f.cpu.step();
+	CHECK_EQ( f.cpu.m_PC, 0xE000 );
+	CHECK_EQ( s_Mem[ 0x0100 | ( ( f.cpu.m_S + 2 ) & 0xFF ) ], 0x05 );
+}
+
 TEST( w65c816_stp_stops_until_reset )
 {
 	const u8 code[] = { 0xDB, 0xE8 };		// STP : INX

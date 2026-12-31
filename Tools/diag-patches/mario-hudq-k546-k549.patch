@@ -1,0 +1,337 @@
+--- a/Source/SuperCPU/supercpu.cpp
++++ b/Source/SuperCPU/supercpu.cpp
+@@ -1235,6 +1235,14 @@
+ // in yields); with activeAhead, active matrix/bitmap bytes whose text row the
+ // beam has not yet reached are delivered inside the picture instead of waiting
+ // for the border.
++// K547 diagnostic: why each flush opportunity ended, with the raster line it
++// sampled (0x3FF when it ended before sampling). Reason codes: 1 handler
++// window, 2 IRQ asserted, 3 screen allowance spent, 4 transfer allowance
++// spent, 5 in-picture ration spent, 6 torn/sprite line, 7 no room, 8 clocked
++// yield, 9 yield, 10 nothing deliverable, 11 forced burst, 0 loop ended.
++u16 g_HudExitLog[ 16 ];
++u32 g_HudExitN = 0;
++#define HUDX( n ) ( g_HudExitLog[ g_HudExitN++ & 15 ] = (u16)( ( hudLine << 4 ) | ( n ) ) )
+ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
+                                      const C64Signals &sig, u32 displayBudget,
+                                      u32 transferBudget, u32 screenBudget,
+@@ -1251,6 +1259,7 @@
+ 	const u32 perLine  = c64CyclesPerLine( sig.video );
+ 	const u32 lines    = c64RasterLines( sig.video );
+ 	const u32 maxChunk = 64;
++	u32 hudLine = 0x3FF;
+ 	const u32 firstDisplayLine = c64DisplayFirstLine( sig.video );
+ 	u32 displayLeft = displayBudget;
+ 	u32 transferLeft = transferBudget;
+@@ -1276,7 +1285,7 @@
+ 			{
+ 				yields++;
+ 				if ( yieldDetail ) yieldDetail[ 1 ]++;
+-				break;
++				{ HUDX( 1 ); break; }
+ 			}
+ 			if ( irqTakeable && yieldRun < SCPU_MIRROR_IRQ_YIELD_LIMIT
+ 			     && bus.irqAsserted() )
+@@ -1284,11 +1293,12 @@
+ 				yieldRun++;
+ 				yields++;
+ 				if ( yieldDetail ) yieldDetail[ 0 ]++;
+-				break;
++				{ HUDX( 2 ); break; }
+ 			}
+ 		}
+ 		const u16 line = bus.rasterLine();
+ 		const_cast<CC64Memory &>( mem ).noteBeamSample( line, bus.hostCycles() );	// K524
++		hudLine = line;
+ 		u32 budgetBytes;
+ 		bool inDisplay = false;
+ 		bool displayPriority = false;
+@@ -1358,7 +1368,7 @@
+ 				// matrix transaction is still incomplete. Its dedicated allowance
+ 				// is larger, but every physical burst below remains 64 bytes and
+ 				// the raster is sampled again before the next one.
+-				if ( screenLeft == 0 ) break;
++				if ( screenLeft == 0 ) { HUDX( 3 ); break; }
+ 				displayPriority = true;
+ 				// Matrix first: its full 1K ring includes the normally unused tail
+ 				// that VSP can expose, as well as bitmap colour selection. The bitmap
+@@ -1380,7 +1390,7 @@
+ 			}
+ 			else
+ 			{
+-				if ( transferLeft == 0 ) break;
++				if ( transferLeft == 0 ) { HUDX( 4 ); break; }
+ 				if ( budgetBytes > transferLeft ) budgetBytes = transferLeft;
+ 			}
+ 		}
+@@ -1449,19 +1459,19 @@
+ 			else if ( displayLeft != 0 && transferLeft != 0 )
+ 				budgetBytes = displayLeft < transferLeft ? displayLeft : transferLeft;
+ 			else
+-				break;		// the in-picture ration is spent
++				{ HUDX( 5 ); break; }		// the in-picture ration is spent
+ 		}
+ 		else
+ 		{
+ 			// Torn or unknown raster. An unusable sample must never authorize
+ 			// a transfer.
+-			break;
++			{ HUDX( 6 ); break; }
+ 		}
+ 
+ 		const u32 chunkCap = inDisplay ? displayChunk : maxChunk;
+ 		const u32 chunk0 = budgetBytes < chunkCap ? budgetBytes : chunkCap;
+ 		if ( chunk0 == 0 )
+-			break;
++			{ HUDX( 7 ); break; }
+ 
+ 		// K510/K511 IRQ yield. A burst here stops the guest for its whole
+ 		// length while the real /IRQ waits; a raster handler that should have
+@@ -1571,14 +1581,14 @@
+ 				{
+ 					yields++;
+ 					if ( yieldDetail ) yieldDetail[ 1 ]++;
+-					break;
++					{ HUDX( 8 ); break; }
+ 				}
+ 				if ( yieldRun < SCPU_MIRROR_IRQ_YIELD_LIMIT )
+ 				{
+ 					yieldRun++;
+ 					yields++;
+ 					if ( yieldDetail ) yieldDetail[ asserted ? 0 : 1 ]++;
+-					break;
++					{ HUDX( 9 ); break; }
+ 				}
+ 				// The bound expired: progress regardless, but a short burst --
+ 				// a quarter of a line, about 11 cycles -- and then the
+@@ -1625,7 +1635,7 @@
+ 
+ 		// A detached or failing sink must not turn this loop into a spin.
+ 		if ( after >= before )
+-			break;
++			{ HUDX( 10 ); break; }
+ 
+ 		const u32 sent = before - after;
+ 		if ( backBurst )
+@@ -1639,7 +1649,7 @@
+ 				displayLeft = ( displayLeft > sent ) ? ( displayLeft - sent ) : 0;
+ 		}
+ 		if ( forcedBurst )
+-			break;
++			{ HUDX( 11 ); break; }
+ 	}
+ }
+ 
+@@ -1735,6 +1745,7 @@
+ 	auto notePoll = [&]()
+ 	{
+ 		const u32 reads = m_Memory.takeTurboRasterReads();
++		{ u32 b = reads < 4 ? reads : reads < 8 ? 4 : reads < 16 ? 5 : reads < 32 ? 6 : 7; m_PollReadHist[ b ]++; }
+ 		// K549: the cap is for a program that POLLS the raster. Super Mario
+ 		// Bros 64's interrupt handlers read $D011/$D012 two to seven times in a
+ 		// run and are not polling, yet the two-read rule capped their HUD redraw
+@@ -1750,6 +1761,31 @@
+ 	};
+ 	auto capped = [&]( u32 bytes ) -> u32
+ 	{ return ( pollCap && bytes > m_MirrorPollCap ) ? m_MirrorPollCap : bytes; };
++	// K546 diagnostic, after every guest run: see HudDiag.
++	auto noteDec = [&]()
++	{
++		if ( !m_Memory.takeD011Dec() ) return;
++		m_HudDecs++;
++		const u32 base = m_Memory.activeScreenBase();
++		m_HudSum.slices += m_HudCur.slices;         m_HudSum.gateIEC += m_HudCur.gateIEC;
++		m_HudSum.gateRaster += m_HudCur.gateRaster; m_HudSum.flushCalls += m_HudCur.flushCalls;
++		m_HudSum.flushBytes += m_HudCur.flushBytes; m_HudSum.approaches += m_HudCur.approaches;
++		m_HudSum.approachC64 += m_HudCur.approachC64; m_HudSum.approachShort += m_HudCur.approachShort;
++		m_HudSum.pollCapped += m_HudCur.pollCapped;
++		if ( base < 0x10000 && m_WriteBuffer.hasPendingInRange( base, 160, false ) )
++		{
++			m_HudCur.pending = m_WriteBuffer.pending();
++			for ( u32 e = 0; e < 16; e++ ) m_HudMissExit[ m_HudMisses & 7 ][ e ] = g_HudExitLog[ ( g_HudExitN + e ) & 15 ];
++			m_HudMissExitN[ m_HudMisses & 7 ] = g_HudExitN;
++			m_HudMiss[ m_HudMisses & 7 ] = m_HudCur;
++			m_HudMisses++;
++		}
++		const HudDiag zero = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++		m_HudCur = zero;
++		g_HudExitN = 0;
++		for ( u32 e = 0; e < 16; e++ ) g_HudExitLog[ e ] = 0;
++	};
++
+ 	while ( ticksUsed < frameTicks )
+ 	{
+ 		const u32 scrubBitmapBase = m_Memory.activeBitmapBase();
+@@ -1771,6 +1807,8 @@
+ 		const u64 ran = m_CPU->run( budget );
+ 		m_Memory.noteGuestStopped();
+ 		notePoll();
++		noteDec();
++		if ( pollCap ) m_HudCur.pollCapped++;
+ 		executed += ran;
+ 		ticksUsed += ran * ticksPerCycle;
+ 		// The first serial edge requests a run break, so this observes the
+@@ -1807,9 +1845,18 @@
+ 		// opportunities the flush proceeds regardless. Mirroring can always
+ 		// wait 100ms, as the serial note above says; it cannot wait for ever.
+ 		rasterCritical = deferRasterWork();
++		if ( !m_WriteBuffer.empty() )
++		{
++			m_HudCur.slices++;
++			if ( m_Memory.iecBusActive() ) m_HudCur.gateIEC++;
++			if ( rasterCritical ) { m_HudCur.gateRaster++; g_HudExitLog[ g_HudExitN++ & 15 ] = (u16)( ( 0x3FFu << 4 ) | 14 ); }
++			else if ( m_Memory.iecBusActive() ) g_HudExitLog[ g_HudExitN++ & 15 ] = (u16)( ( 0x3FFu << 4 ) | 15 );
++		}
++		const u32 hudPendBefore = m_WriteBuffer.pending();
+ 		if ( !m_MirrorHalted && !m_Memory.iecBusActive() && !rasterCritical
+ 		     && !m_WriteBuffer.empty() && ticksUsed < frameTicks )
+ 		{
++			m_HudCur.flushCalls++;
+ 			// One tag for the whole helper: its raster queries and its physical
+ 			// installments are the same stop, and splitting them would need the
+ 			// memory layer plumbed through a function that takes an IC64Bus.
+@@ -1831,6 +1878,7 @@
+ 			                           : transferPerOpportunity ),
+ 			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
+ 			                         m_MirrorActiveAhead, m_Memory );
++			{ const u32 a = m_WriteBuffer.pending(); if ( hudPendBefore > a ) m_HudCur.flushBytes += hudPendBefore - a; }
+ 		}
+ 
+ 		// Physical-C64 display DRAM can acquire sparse stored single-bit errors
+@@ -1951,6 +1999,13 @@
+ 			}
+ 			m_Memory.noteGuestStopped();
+ 			notePoll();
++			m_HudCur.approaches++;
++			// K547: where the approach set off (12) and where it ended (13).
++			g_HudExitLog[ g_HudExitN++ & 15 ] = (u16)( ( (u32)line << 4 ) | 12 );
++			g_HudExitLog[ g_HudExitN++ & 15 ] = (u16)( ( ( ( (u32)line + (u32)( ( hostPerC64 ? ( m_Bus->hostCycles() - hostFrom ) / hostPerC64 : m_Memory.emuNow() - approachFrom ) / c64CyclesPerLine( sig.video ) ) ) % lines ) << 4 ) | 13 );
++			m_HudCur.approachC64 += (u32)( m_Memory.emuNow() - approachFrom );
++			if ( m_Memory.emuNow() - approachFrom < approachC64 ) m_HudCur.approachShort++;
++			noteDec();
+ 			executed += ran;
+ 			m_FrameTickDebt += ran * ticksPerCycle;
+ 			updateIECEpochDiagnostic();
+@@ -1982,6 +2037,7 @@
+ 			                           : transferPerOpportunity ),
+ 			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
+ 			                         m_MirrorActiveAhead, m_Memory );
++			m_HudCur.flushCalls++;
+ 
+ 			// Spare border time goes to convergence: re-deliver a slice of
+ 			// clean shadow so real DRAM provably approaches shadow no matter
+--- a/Source/SuperCPU/supercpu.h
++++ b/Source/SuperCPU/supercpu.h
+@@ -398,7 +398,22 @@
+ 	// turbo; 0 = off. See CC64Memory::takeTurboRasterReads.
+ 	u32 m_MirrorPollCap = 20;
+ 	u64 m_PollCapOpportunities = 0;
++	// K546 diagnostic: is the first 80 bytes of the live matrix (Mario's HUD)
++	// still queued when the VSP DEC is written, and what the scheduler did in
++	// the frame leading up to it. Counters run from one DEC to the next.
++	struct HudDiag
++	{
++		u32 slices, gateIEC, gateRaster, flushCalls, flushBytes;
++		u32 approaches, approachC64, approachShort, pollCapped, pending;
++	};
++	HudDiag m_HudCur = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++	HudDiag m_HudMiss[ 8 ];
++	HudDiag m_HudSum = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++	u64 m_HudDecs = 0, m_HudMisses = 0;
++	u16 m_HudMissExit[ 8 ][ 16 ];
++	u32 m_HudMissExitN[ 8 ];
+ 	u64 m_PollHeavyUntil = 0;	// K549: frame until which the program counts as a raster poller
++	u32 m_PollReadHist[ 8 ] = { 0 };	// raster reads per guest run: 0,1,2,3,4-7,8-15,16-31,32+
+ 	void setMirrorPollCap( u32 bytes ) { m_MirrorPollCap = bytes > 64 ? 64 : bytes; }
+ 	void setMirrorActiveAhead( bool on ) { m_MirrorActiveAhead = on; }
+ 	// How many consecutive opportunities may be skipped. Mario's window is
+--- a/Source/C64/c64_memory.cpp
++++ b/Source/C64/c64_memory.cpp
+@@ -2378,6 +2378,11 @@
+ 			m_VICRegShadow[ vicReg ] = value;
+ 			if ( vicReg == 0x11 )
+ 			{
++				// K546 diagnostic: a DEC $D011 at a selected 1MHz is a VSP
++				// trigger; the frame loop checks the HUD row's queue there.
++				if ( value == (u8)( oldVICValue - 1 ) && m_SelectedEmulatedHz != 0
++				     && m_SelectedEmulatedHz <= 1000000u )
++					m_D011DecMark = 1;
+ 				// THE DIRECT TEST for the RST8 sampling bug, free on a branch
+ 				// the map check already takes. Mario's own code is careful --
+ 				// $09DA does AND #$7F before STA $D011 -- so across a gameplay
+--- a/Source/C64/c64_memory.h
++++ b/Source/C64/c64_memory.h
+@@ -3198,6 +3198,8 @@
+ public:
+ 	u32 m_TurboRasterReads = 0;
+ 	u32 takeTurboRasterReads() { const u32 n = m_TurboRasterReads; m_TurboRasterReads = 0; return n; }
++	u8 m_D011DecMark = 0;		// K546 diagnostic, see the $D011 write arm
++	bool takeD011Dec() { const bool d = m_D011DecMark != 0; m_D011DecMark = 0; return d; }
+ 	// K548: host clocks per physical C64 cycle (0 when the bus has no clock).
+ 	u64 hostPerC64Cycle() const { return m_HostPerEmuQ16Slow >> 16; }
+ private:
+--- a/Source/App/boot.cpp
++++ b/Source/App/boot.cpp
+@@ -2849,6 +2849,50 @@
+ 		scpuLineDecimal( dst, capacity, length, superCPU.m_MirrorPollCap );
+ 		scpuLineText( dst, capacity, length, " capped-opportunities=" );
+ 		scpuLineDecimal64( dst, capacity, length, superCPU.m_PollCapOpportunities );
++		scpuLineText( dst, capacity, length, "\r\nhudq: decs=" );
++		scpuLineDecimal64( dst, capacity, length, superCPU.m_HudDecs );
++		scpuLineText( dst, capacity, length, " misses=" );
++		scpuLineDecimal64( dst, capacity, length, superCPU.m_HudMisses );
++		for ( u32 hq = 0; hq < 9; hq++ )
++		{
++			if ( hq < 8 && hq >= superCPU.m_HudMisses ) continue;
++			const CSuperCPU::HudDiag &h = hq < 8 ? superCPU.m_HudMiss[ hq ] : superCPU.m_HudSum;
++			scpuLineText( dst, capacity, length, hq < 8 ? "\r\nhudq miss: pending=" : "\r\nhudq sum-all-frames: pending=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.pending );
++			scpuLineText( dst, capacity, length, " slices=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.slices );
++			scpuLineText( dst, capacity, length, " gate-iec=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.gateIEC );
++			scpuLineText( dst, capacity, length, " gate-raster=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.gateRaster );
++			scpuLineText( dst, capacity, length, " flushcalls=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.flushCalls );
++			scpuLineText( dst, capacity, length, " flushbytes=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.flushBytes );
++			scpuLineText( dst, capacity, length, " approaches=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.approaches );
++			scpuLineText( dst, capacity, length, " approach-c64=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.approachC64 );
++			scpuLineText( dst, capacity, length, " approach-short=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.approachShort );
++			scpuLineText( dst, capacity, length, " pollcapped=" );
++			scpuLineDecimal( dst, capacity, length, (int)h.pollCapped );
++			if ( hq < 8 )
++			{
++				scpuLineText( dst, capacity, length, " exits=" );
++				scpuLineDecimal( dst, capacity, length, (int)superCPU.m_HudMissExitN[ hq ] );
++				scpuLineText( dst, capacity, length, " line:reason" );
++				for ( u32 e = 0; e < 16; e++ )
++				{
++					const u16 x = superCPU.m_HudMissExit[ hq ][ e ];
++					if ( !x ) continue;
++					scpuLineText( dst, capacity, length, " " );
++					scpuLineDecimal( dst, capacity, length, (int)( x >> 4 ) );
++					scpuLineText( dst, capacity, length, ":" );
++					scpuLineDecimal( dst, capacity, length, (int)( x & 15 ) );
++				}
++			}
++		}
+ 		scpuLineText( dst, capacity, length, "\r\n" );
+ 	}
+ 	scpuLineText( dst, capacity, length, "iecwin: mode=" );
+--- a/Tools/host_game/gamerun.cpp
++++ b/Tools/host_game/gamerun.cpp
+@@ -519,7 +519,8 @@
+ 	CW65C816 *cpu = scpu.core65816();
+ 	g_CPU = cpu;
+ 	g_Mem = &scpu.memory();
+-	atexit( []{ printf( "poller until frame %llu of %llu; ", (unsigned long long)g_SCPU->m_PollHeavyUntil, (unsigned long long)g_SCPU->m_FramesRun ); printf( "\n" ); } );
++	atexit( []{ printf( "poller until frame %llu of %llu; ", (unsigned long long)g_SCPU->m_PollHeavyUntil, (unsigned long long)g_SCPU->m_FramesRun ); printf( "pollreads hist 0/1/2/3/4-7/8-15/16-31/32+:" ); for ( u32 b = 0; b < 8; b++ ) printf( " %u", g_SCPU->m_PollReadHist[ b ] ); printf( "\n" ); } );
++	atexit( []{ const CSuperCPU::HudDiag &h = g_SCPU->m_HudSum; printf( "hudq: decs=%llu misses=%llu; all frames: slices=%u gate-iec=%u gate-raster=%u flushcalls=%u flushbytes=%u approaches=%u approach-c64=%u approach-short=%u pollcapped=%u\n", (unsigned long long)g_SCPU->m_HudDecs, (unsigned long long)g_SCPU->m_HudMisses, h.slices, h.gateIEC, h.gateRaster, h.flushCalls, h.flushBytes, h.approaches, h.approachC64, h.approachShort, h.pollCapped ); } );
+ 	atexit( []{ printf( "pollcap: bytes=%u capped-opportunities=%llu\n", g_SCPU->m_MirrorPollCap, (unsigned long long)g_SCPU->m_PollCapOpportunities ); } );
+ 	atexit( []{ for ( int k = 0; k < 2; k++ ) { printf( "$D011 %s written at bus raster line:", k ? "text" : "bitmap" ); for ( int l = 0; l < 320; l++ ) if ( g_D011Line[ k ][ l ] ) printf( " %d:%u", l, g_D011Line[ k ][ l ] ); printf( "\n" ); } } );
+ 	atexit( []{ printf( "cia2 counter resumes (K539 path): %llu, synth NMIs %llu\n", (unsigned long long)g_Mem->m_CIA2CountResumes, (unsigned long long)g_Mem->m_SynthNMIsDelivered ); } );

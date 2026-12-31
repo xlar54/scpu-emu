@@ -29,7 +29,7 @@
 #define _config_h
 
 
-#define TIMING_NAMES 68
+#define TIMING_NAMES 69
 const char timingNames[][32] = {
 	"WAIT_FOR_SIGNALS", 
 	"WAIT_CYCLE_READ", 
@@ -278,6 +278,9 @@ const char timingNames[][32] = {
 	// K532: a masked CIA2 timer whose ICR the program polls keeps
 	// instruction-exact ticks (Mario). 1 (default) on, exact 0 off.
 	"CIA2_POLL_FINE",
+	// K544: byte cap on every mirror installment while a turbo program is
+	// polling $D011/$D012 for a raster line. Default 20; exact 0 = off.
+	"MIRROR_POLL_CAP",
 };
 
 // A missing comma between two entries concatenates the literals, silently
@@ -425,6 +428,7 @@ extern int cfgIECScreenThrough;		// K526, default 1
 extern int cfgCIA1ReadConfirm;		// K527, default 1
 extern int cfgRAMDump;				// K528, default 0
 extern int cfgCIA2PollFine;		// K532, default 1
+extern int cfgMirrorPollCap;		// K544, default 20
 extern int cfgIECTimedAlign;		// K529, default 1
 extern int cfgIRQRingDetail;	// K520, default 0
 

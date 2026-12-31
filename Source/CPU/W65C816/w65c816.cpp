@@ -83,6 +83,7 @@ void CW65C816::reset()
 	m_PC = read16Bank0( (u16)W65_VEC_EMU_RESET );
 
 	applyE();
+	m_Pending = 0;		// K543: reset drops a carried W65_PEND_IOLD
 	rebuildPending();
 }
 
@@ -458,6 +459,18 @@ u32 CW65C816::stepInner()
 
 	// STP stops the clock, and only RESET restarts it -- not IRQ, not NMI. Burn
 	// a cycle and keep ticking the bus so the C64 around us carries on.
+	// K543, measured on the real SuperCPU (Tools/hwprobe/cliprobe): the
+	// interrupt decision after an instruction that changes I is made with the
+	// OLD I. CLI/PLP/REP with IRQ already low run one more instruction first;
+	// CLI/SEI takes the IRQ after the SEI, with I=1 on the stack. The bit
+	// lives for exactly this one prologue.
+	u8 irqMask = (u8)( m_P & W65_I );
+	if ( m_Pending & W65_PEND_IOLD )
+	{
+		irqMask = m_IPrev;
+		m_Pending &= (u8)~W65_PEND_IOLD;
+	}
+
 	if ( m_Stopped )
 	{
 		m_Cycles += 1;
@@ -525,7 +538,7 @@ u32 CW65C816::stepInner()
 		m_Pending &= (u8)~W65_PEND_WAITING;
 	}
 
-	if ( irq && !( m_P & W65_I ) )
+	if ( irq && !irqMask )
 	{
 		m_IRQsTaken++;
 		// Before serviceInterrupt pushes: the ring wants the PC we are
@@ -990,8 +1003,12 @@ u32 CW65C816::stepInner()
 		break;
 	case 0x28:																// PLP
 		// In emulation mode this cannot touch m or x; applyE() re-asserts them.
-		m_P = pull8();
-		applyE();
+		{
+			const u8 oldI = (u8)( m_P & W65_I );
+			m_P = pull8();
+			applyE();
+			noteIChange( oldI );
+		}
 		break;
 	// K534: PLB is a "new"-class pull as well. In emulation mode with S=$01FF
 	// the silicon reads $0200 and only then puts S back in page 1; pull8()
@@ -1330,8 +1347,8 @@ u32 CW65C816::stepInner()
 	// --- flags -------------------------------------------------------------
 	case 0x18: m_P = (u8)( m_P & ~W65_C ); break;						// CLC
 	case 0x38: m_P |= W65_C; break;										// SEC
-	case 0x58: m_P = (u8)( m_P & ~W65_I ); break;						// CLI
-	case 0x78: m_P |= W65_I; break;										// SEI
+	case 0x58: { const u8 oldI = (u8)( m_P & W65_I ); m_P = (u8)( m_P & ~W65_I ); noteIChange( oldI ); } break;	// CLI
+	case 0x78: { const u8 oldI = (u8)( m_P & W65_I ); m_P |= W65_I; noteIChange( oldI ); } break;	// SEI
 	case 0xB8: m_P = (u8)( m_P & ~W65_V ); break;						// CLV
 	case 0xD8: m_P = (u8)( m_P & ~W65_D ); break;						// CLD
 	case 0xF8: m_P |= W65_D; break;										// SED
@@ -1339,8 +1356,8 @@ u32 CW65C816::stepInner()
 	// REP and SEP can modify ANY status bit -- SEP #$04 is a legal, unidiomatic
 	// SEI. In emulation mode they cannot touch m or x; applyE() enforces that at
 	// the end of the instruction, and every other named bit still changes.
-	case 0xC2: m_P = (u8)( m_P & ~fetch8() ); applyE(); break;			// REP #imm
-	case 0xE2: m_P = (u8)( m_P |  fetch8() ); applyE(); break;			// SEP #imm
+	case 0xC2: { const u8 oldI = (u8)( m_P & W65_I ); m_P = (u8)( m_P & ~fetch8() ); applyE(); noteIChange( oldI ); } break;	// REP #imm
+	case 0xE2: { const u8 oldI = (u8)( m_P & W65_I ); m_P = (u8)( m_P |  fetch8() ); applyE(); noteIChange( oldI ); } break;	// SEP #imm
 
 	case 0xFB:															// XCE
 		{

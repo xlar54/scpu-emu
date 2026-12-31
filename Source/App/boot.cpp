@@ -2469,8 +2469,8 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 					scpuLineText( dst, capacity, length, ": no base\r\n" );
 					continue;
 				}
-				u32 mismatch = 0, addrLow = 0, dirty = 0, sampled = 0;
-				u16 sampleOff[ 16 ]; u8 sampleExp[ 16 ], samplePhy[ 16 ];
+				u32 mismatch = 0, addrLow = 0, dirty = 0, sampled = 0, confirmed = 0;
+				u16 sampleOff[ 16 ]; u8 sampleExp[ 16 ], samplePhy[ 16 ], sampleAgain[ 16 ];
 				for ( u32 i = 0; i < reg.len; i++ )
 				{
 					const u16 a = (u16)( reg.base + i );
@@ -2482,11 +2482,17 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 					if ( w.pendingInRange( a, 1 ) ) { dirty++; continue; }
 					mismatch++;
 					if ( physical == (u8)a ) addrLow++;
+					// K549: read it again, three times. A value that comes back
+					// right was a bad READ, not bad DRAM; the count is printed.
+					u8 again = 0;
+					for ( u32 t = 0; t < 3; t++ ) if ( bus->readRAM( a ) == expected ) again++;
+					if ( again == 0 ) confirmed++;
 					if ( sampled < 16 )
 					{
 						sampleOff[ sampled ] = (u16)i;
 						sampleExp[ sampled ] = expected;
 						samplePhy[ sampled ] = physical;
+						sampleAgain[ sampled ] = again;
 						sampled++;
 					}
 				}
@@ -2497,6 +2503,8 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 				scpuLineDecimal( dst, capacity, length, reg.len );
 				scpuLineText( dst, capacity, length, " mismatch=" );
 				scpuLineDecimal( dst, capacity, length, mismatch );
+				scpuLineText( dst, capacity, length, " confirmed-in-dram=" );
+				scpuLineDecimal( dst, capacity, length, confirmed );
 				scpuLineText( dst, capacity, length, " addrlow=" );
 				scpuLineDecimal( dst, capacity, length, addrLow );
 				scpuLineText( dst, capacity, length, " dirty-skipped=" );
@@ -2510,6 +2518,8 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 					scpuLineHexByte( dst, capacity, length, sampleExp[ i ] );
 					scpuLineChar( dst, capacity, length, '/' );
 					scpuLineHexByte( dst, capacity, length, samplePhy[ i ] );
+					scpuLineText( dst, capacity, length, "/ok" );
+					scpuLineDecimal( dst, capacity, length, sampleAgain[ i ] );
 				}
 				scpuLineText( dst, capacity, length, "\r\n" );
 			}
@@ -2835,6 +2845,10 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 		scpuLineDecimal64( dst, capacity, length, cm.m_CIA2ICRPollArms );
 		scpuLineText( dst, capacity, length, " polled-now=" );
 		scpuLineDecimal( dst, capacity, length, cm.m_CIA2ICRPolled ? 1 : 0 );
+		scpuLineText( dst, capacity, length, "\r\npollcap: bytes=" );
+		scpuLineDecimal( dst, capacity, length, superCPU.m_MirrorPollCap );
+		scpuLineText( dst, capacity, length, " capped-opportunities=" );
+		scpuLineDecimal64( dst, capacity, length, superCPU.m_PollCapOpportunities );
 		scpuLineText( dst, capacity, length, "\r\n" );
 	}
 	scpuLineText( dst, capacity, length, "iecwin: mode=" );
@@ -4008,6 +4022,7 @@ void scpuBootRun( CLogger *logger )
 	superCPU.memory().m_CIA1ReadConfirm = ( cfgCIA1ReadConfirm != 0 );	// K527
 	superCPU.memory().m_IECTimedAlign = ( cfgIECTimedAlign != 0 );	// K529
 	superCPU.memory().m_CIA2PollFine = ( cfgCIA2PollFine != 0 );	// K532
+	superCPU.setMirrorPollCap( (u32)cfgMirrorPollCap );	// K544
 	logger->Write( "SCPU", LogNotice,
 	               "mirror in-picture: chunk=%d irq-yield=%s active-ahead=%s",
 	               cfgMirrorDisplayChunk,

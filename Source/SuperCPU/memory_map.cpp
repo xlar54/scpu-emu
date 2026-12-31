@@ -102,12 +102,17 @@ u8 CSuperCPUMemoryMap::readAbove( scpu_addr_t addr )
 	// SuperRAM proper. Banks $02 upward map linearly onto the SIMM, and an
 	// address beyond the fitted size aliases down -- which is how software
 	// discovers how much is installed.
-	if ( m_SIMM && m_SIMM->present() && addr < m_SIMM->sizeBytes() )
+	if ( m_SIMM && m_SIMM->present() && m_SIMM->decodesMain( addr ) )
 	{
 		if ( m_Bank0 ) m_Bank0->noteFastHalfCycles(
 			m_SIMM->accessPenaltyHalfCycles( addr, false ) );
 		return m_SIMM->read( addr );
 	}
+
+	// K536: outside the configured aperture the real card returns its
+	// read-ahead latch, not the bank byte (measured; see fast_ram.h).
+	if ( m_SIMM && m_SIMM->present() && m_SIMM->measuredDecode() )
+		return m_SIMM->openRead();
 
 	// Nothing decodes here. A 65816 leaves the bank byte on the bus.
 	return (u8)( addr >> 16 );
@@ -144,10 +149,12 @@ void CSuperCPUMemoryMap::writeAbove( scpu_addr_t addr, u8 value )
 		return;
 	}
 
-	if ( m_SIMM && m_SIMM->present() && addr < m_SIMM->sizeBytes() )
+	if ( m_SIMM && m_SIMM->present() && m_SIMM->decodesMain( addr ) )
 	{
 		if ( m_Bank0 ) m_Bank0->noteFastHalfCycles(
 			m_SIMM->accessPenaltyHalfCycles( addr, true ) );
 		m_SIMM->write( addr, value );
 	}
+	else if ( m_SIMM && m_SIMM->present() && m_SIMM->measuredDecode() )
+		m_SIMM->openWrite( value );
 }

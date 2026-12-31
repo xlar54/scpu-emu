@@ -59,7 +59,7 @@ void c64BankingInit()
 
 				case 0xA:
 				case 0xB:
-					if ( !game && !exrom && loram && hiram )
+					if ( !game && !exrom && hiram )
 						r = REG_CART_ROMH;			// 16K cartridge
 					else if ( game && loram && hiram )
 						r = REG_BASIC;
@@ -69,7 +69,7 @@ void c64BankingInit()
 					// RAM only when both LORAM and HIRAM are low; otherwise
 					// CHAREN picks between the character ROM and the I/O chips.
 					if ( !loram && !hiram )  r = REG_RAM;
-					else if ( !charen )      r = REG_CHARROM;
+					else if ( !charen )      r = ( hiram || game ) ? REG_CHARROM : REG_RAM;
 					else                     r = REG_IO;
 					break;
 

@@ -134,12 +134,12 @@ public:
 
 	u8 reuHostRead( u16 addr ) override
 	{
-		return m_Memory ? m_Memory->read8( addr ) : 0xFF;
+		return m_Memory ? m_Memory->dmaRead8( addr ) : 0xFF;
 	}
 
 	void reuHostWrite( u16 addr, u8 value ) override
 	{
-		if ( m_Memory ) m_Memory->write8( addr, value );
+		if ( m_Memory ) m_Memory->dmaWrite8( addr, value );
 	}
 
 private:

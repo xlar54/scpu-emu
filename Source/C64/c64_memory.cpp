@@ -173,19 +173,34 @@ void CC64Memory::cia2TimerWrite( u16 a, u8 v )
 	switch ( a )
 	{
 	case 0xDD04: m_CIA2TALatch = (u16)( ( m_CIA2TALatch & 0xFF00 ) | v ); break;
-	case 0xDD05: m_CIA2TALatch = (u16)( ( m_CIA2TALatch & 0x00FF ) | ( (u16)v << 8 ) ); break;
+	case 0xDD05:
+		m_CIA2TALatch = (u16)( ( m_CIA2TALatch & 0x00FF ) | ( (u16)v << 8 ) );
+		// K539: the high-byte write loads the counter while the timer is
+		// stopped (MOS 6526 datasheet p6). The low byte never does.
+		if ( !( m_CIA2TACR & 0x01 ) )
+		{
+			m_CIA2TACount = m_CIA2TALatch;
+			m_CIA2TAKnown = true;
+		}
+		break;
 	case 0xDD06: m_CIA2TBLatch = (u16)( ( m_CIA2TBLatch & 0xFF00 ) | v ); break;
-	case 0xDD07: m_CIA2TBLatch = (u16)( ( m_CIA2TBLatch & 0x00FF ) | ( (u16)v << 8 ) ); break;
+	case 0xDD07:
+		m_CIA2TBLatch = (u16)( ( m_CIA2TBLatch & 0x00FF ) | ( (u16)v << 8 ) );
+		if ( !( m_CIA2TBCR & 0x01 ) )
+		{
+			m_CIA2TBCount = m_CIA2TBLatch;
+			m_CIA2TBKnown = true;
+		}
+		break;
 
 	case 0xDD0D:
 		// Set/clear semantics via bit 7, like the chip.
 		if ( v & 0x80 ) m_CIA2ICRMask |= (u8)( v & 0x1F );
 		else            m_CIA2ICRMask &= (u8)~( v & 0x1F );
-		// Disabling both timer sources ends any synthetic assertion: on the
-		// chip that mask change is exactly what releases the line.
-		if ( !( m_CIA2ICRMask & 0x03 ) )
-			m_SynthNMIActive = false;
-		else
+		// K542: a mask write never releases the line. The chip's IR bit is
+		// a latch that only an ICR read clears (6526 datasheet; VICE ciacore:
+		// "pending and active interrupts are never cancelled"), so the
+		// synthetic level survives a mask clear exactly as the real one does.
 		{
 			// Enabling with an underflow already pending asserts the line
 			// RIGHT NOW -- the chip evaluates (pending & mask) continuously.
@@ -203,15 +218,35 @@ void CC64Memory::cia2TimerWrite( u16 a, u8 v )
 		// that leaves a running timer running does not restart the count,
 		// exactly like the chip. Counting CNT pulses (bit 5) is external
 		// input we cannot model: disarm and let the sampled line handle it.
+		//
+		// K539 (CODEX core review): the COUNTER is separate from the latch.
+		// A plain START resumes from the counter; only FORCE LOAD (bit 4), a
+		// high-byte write while stopped, or an underflow reload it. STOP keeps
+		// the remaining count. STOP and LOAD are anchored at the end of the
+		// storing instruction, exactly like START (see m_CIA2ArmPending).
 		if ( v & 0x20 )
-			m_CIA2TADeadline = 0;
-		else if ( ( v & 0x01 ) && ( !( m_CIA2TACR & 0x01 ) || ( v & 0x10 ) ) )
 		{
-			m_CIA2ArmPending |= 0x01;		// anchored in cia2FinishArm()
+			// K542: the PHI2 count stops at the end of this instruction, like
+			// a plain STOP. K540 (CODEX): started on external pulses, the
+			// counter then moves where this model cannot see -- cia2FinishArm
+			// marks it unknown until a verifiable reload.
+			m_CIA2ArmPending = (u8)( ( m_CIA2ArmPending & ~0x01 ) | 0x04
+			                         | ( ( v & 0x10 ) ? 0x10 : 0 ) );
+			m_FineTicks = 1;
+		}
+		else if ( ( v & 0x01 )
+		          && ( !( m_CIA2TACR & 0x01 ) || ( v & 0x10 ) )
+		          && ( ( v & 0x10 ) || m_CIA2TAKnown ) )
+		{
+			m_CIA2ArmPending |= (u8)( 0x01 | ( ( v & 0x10 ) ? 0x10 : 0 ) );
 			m_FineTicks = 1;		// K521
 		}
 		else if ( !( v & 0x01 ) )
-			m_CIA2TADeadline = 0;
+		{
+			m_CIA2ArmPending = (u8)( ( m_CIA2ArmPending & ~0x01 ) | 0x04
+			                         | ( ( v & 0x10 ) ? 0x10 : 0 ) );
+			m_FineTicks = 1;
+		}
 		m_CIA2TACR = v;
 		break;
 
@@ -219,14 +254,28 @@ void CC64Memory::cia2TimerWrite( u16 a, u8 v )
 		// Timer B: as A, plus bits 5-6 select CNT or timer-A-underflow
 		// counting -- both unmodelable here.
 		if ( v & 0x60 )
-			m_CIA2TBDeadline = 0;
-		else if ( ( v & 0x01 ) && ( !( m_CIA2TBCR & 0x01 ) || ( v & 0x10 ) ) )
 		{
-			m_CIA2ArmPending |= 0x02;		// anchored in cia2FinishArm()
+			// K542: the PHI2 count stops at the end of this instruction, like
+			// a plain STOP. K540 (CODEX): started on external pulses, the
+			// counter then moves where this model cannot see -- cia2FinishArm
+			// marks it unknown until a verifiable reload.
+			m_CIA2ArmPending = (u8)( ( m_CIA2ArmPending & ~0x02 ) | 0x08
+			                         | ( ( v & 0x10 ) ? 0x20 : 0 ) );
+			m_FineTicks = 1;
+		}
+		else if ( ( v & 0x01 )
+		          && ( !( m_CIA2TBCR & 0x01 ) || ( v & 0x10 ) )
+		          && ( ( v & 0x10 ) || m_CIA2TBKnown ) )
+		{
+			m_CIA2ArmPending |= (u8)( 0x02 | ( ( v & 0x10 ) ? 0x20 : 0 ) );
 			m_FineTicks = 1;		// K521
 		}
 		else if ( !( v & 0x01 ) )
-			m_CIA2TBDeadline = 0;
+		{
+			m_CIA2ArmPending = (u8)( ( m_CIA2ArmPending & ~0x02 ) | 0x08
+			                         | ( ( v & 0x10 ) ? 0x20 : 0 ) );
+			m_FineTicks = 1;
+		}
 		m_CIA2TBCR = v;
 		break;
 
@@ -258,8 +307,17 @@ void CC64Memory::cia2RecomputeNMIState()
 	// modeled timer. A program mixing FLAG or SDR interrupts with timer
 	// interrupts gets the sampled line for everything -- jittery, but never
 	// wrong about which sources exist.
+	// K542: a started timer this model is not counting (CNT/cascade input,
+	// or an unknown count) can set a pending bit unseen. Remember that until
+	// an ICR read clears the chip; such a source cannot be owned.
+	if ( ( m_CIA2TACR & 0x01 ) && !m_CIA2TADeadline && !( m_CIA2ArmPending & 0x01 ) )
+		m_CIA2PendUnknown |= 0x01;
+	if ( ( m_CIA2TBCR & 0x01 ) && !m_CIA2TBDeadline && !( m_CIA2ArmPending & 0x02 ) )
+		m_CIA2PendUnknown |= 0x02;
+
 	m_CIA2NMIOwned = m_NMIRetimeEnable
 	              && ( m_CIA2ICRMask & 0x03 ) != 0
+	              && ( m_CIA2ICRMask & m_CIA2PendUnknown ) == 0
 	              && ( m_CIA2ICRMask & 0x1C ) == 0
 	              // K533 (CODEX core review): and only for a source this model
 	              // can actually produce -- PHI2-clocked, with a deadline, a
@@ -276,19 +334,74 @@ void CC64Memory::cia2RecomputeNMIState()
 	syncFineTicks();		// K521: m_CIA2NMIDeadline / m_CIA2ArmPending changed
 }
 
+void CC64Memory::cia2PauseTimer( u64 &deadline, u16 &count, u16 latch )
+{
+	// Convert a live deadline back into the counter value it stands for.
+	// deadline = anchor + span( count + 1 ), so the inverse is remaining - 1.
+	if ( !deadline )
+		return;
+	const u64 now = ciaNow();
+	if ( deadline > now )
+	{
+		u64 n = ( deadline - now + m_CIA2FactorInUse / 2 ) / m_CIA2FactorInUse;
+		if ( n < 1 )       n = 1;
+		if ( n > 0x10000 ) n = 0x10000;
+		count = (u16)( n - 1 );
+	}
+	else
+		count = latch;				// reached: the underflow reloaded it
+	deadline = 0;
+}
+
 void CC64Memory::cia2FinishArm()
 {
 	cia2OnRateChange();				// units first, then the anchor
+	const u8 pending = m_CIA2ArmPending;
+	m_CIA2ArmPending = 0;
+
+	// K542: ack tail. The ICR read sits on the reading instruction's last
+	// cycle, so an underflow reached anywhere inside that instruction was
+	// already in the byte the chip returned and was cleared by the read.
+	// Advance those deadlines WITHOUT latching a pending bit.
+	if ( pending & 0x40 )
+		cia2ProcessDue( false );
+
+	// K539: order within one instruction is STOP, LOAD, START. A deadline
+	// reached inside the stopping instruction is NOT synthesised here: the
+	// stopped timer no longer owns the line, so the physical chip's own
+	// assertion is what the sampled line delivers.
 	const u64 now = ciaNow();
-	if ( m_CIA2ArmPending & 0x01 )
+	if ( pending & 0x04 )
+		cia2PauseTimer( m_CIA2TADeadline, m_CIA2TACount, m_CIA2TALatch );
+	if ( pending & 0x08 )
+		cia2PauseTimer( m_CIA2TBDeadline, m_CIA2TBCount, m_CIA2TBLatch );
+	// Diagnostic: a plain START whose counter differs from the latch is the
+	// only arm that behaves differently from the pre-K539 model.
+	if ( ( ( pending & 0x11 ) == 0x01 && m_CIA2TACount != m_CIA2TALatch )
+	     || ( ( pending & 0x22 ) == 0x02 && m_CIA2TBCount != m_CIA2TBLatch ) )
+		m_CIA2CountResumes++;
+	if ( pending & 0x10 )
 	{
-		m_CIA2TADeadline = now + ciaSpan( (u64)m_CIA2TALatch + 1 );
+		m_CIA2TACount = m_CIA2TALatch;
+		m_CIA2TAKnown = true;
+	}
+	if ( ( m_CIA2TACR & 0x20 ) && ( m_CIA2TACR & 0x01 ) )
+		m_CIA2TAKnown = false;
+	if ( pending & 0x20 )
+	{
+		m_CIA2TBCount = m_CIA2TBLatch;
+		m_CIA2TBKnown = true;
+	}
+	if ( ( m_CIA2TBCR & 0x60 ) && ( m_CIA2TBCR & 0x01 ) )
+		m_CIA2TBKnown = false;
+	if ( pending & 0x01 )
+	{
+		m_CIA2TADeadline = now + ciaSpan( (u64)m_CIA2TACount + 1 );
 		m_NMITraceArmAt = now;
 		m_NMITraceGen++;
 	}
-	if ( m_CIA2ArmPending & 0x02 )
-		m_CIA2TBDeadline = now + ciaSpan( (u64)m_CIA2TBLatch + 1 );
-	m_CIA2ArmPending = 0;
+	if ( pending & 0x02 )
+		m_CIA2TBDeadline = now + ciaSpan( (u64)m_CIA2TBCount + 1 );
 	cia2RecomputeNMIState();
 }
 
@@ -314,36 +427,56 @@ void CC64Memory::cia2MaybeDeliverSynthNMI()
 	}
 }
 
-void CC64Memory::ciaTimerNMIDue()
+void CC64Memory::cia2ProcessDue( bool latch )
 {
-	cia2OnRateChange();				// continuous re-arm below uses fresh units
 	const u64 now = ciaNow();
 
 	if ( m_CIA2TADeadline && now >= m_CIA2TADeadline )
 	{
-		m_CIA2ICRPending |= 0x01;		// latches regardless of the mask
-		m_NMITraceLatchAt = now;
-		m_NMITraceLatchGen = m_NMITraceGen;
+		if ( latch )
+		{
+			m_CIA2ICRPending |= 0x01;		// latches regardless of the mask
+			m_NMITraceLatchAt = now;
+			m_NMITraceLatchGen = m_NMITraceGen;
+		}
 		if ( m_CIA2TACR & 0x08 )
 		{
 			m_CIA2TADeadline = 0;			// one-shot: the chip clears START
 			m_CIA2TACR &= (u8)~0x01;
+			m_CIA2TACount = m_CIA2TALatch;	// K539: and reloads the counter
+			m_CIA2TAKnown = true;
 		}
 		else
-			m_CIA2TADeadline += ciaSpan( (u64)m_CIA2TALatch + 1 );
+		{
+			// K542: step past NOW in one go. One period per call fell
+			// behind without bound for periods shorter than the call spacing.
+			const u64 span = ciaSpan( (u64)m_CIA2TALatch + 1 );
+			m_CIA2TADeadline += ( ( now - m_CIA2TADeadline ) / span + 1 ) * span;
+		}
 	}
 	if ( m_CIA2TBDeadline && now >= m_CIA2TBDeadline )
 	{
-		m_CIA2ICRPending |= 0x02;
+		if ( latch )
+			m_CIA2ICRPending |= 0x02;
 		if ( m_CIA2TBCR & 0x08 )
 		{
 			m_CIA2TBDeadline = 0;
 			m_CIA2TBCR &= (u8)~0x01;
+			m_CIA2TBCount = m_CIA2TBLatch;
+			m_CIA2TBKnown = true;
 		}
 		else
-			m_CIA2TBDeadline += ciaSpan( (u64)m_CIA2TBLatch + 1 );
+		{
+			const u64 span = ciaSpan( (u64)m_CIA2TBLatch + 1 );
+			m_CIA2TBDeadline += ( ( now - m_CIA2TBDeadline ) / span + 1 ) * span;
+		}
 	}
+}
 
+void CC64Memory::ciaTimerNMIDue()
+{
+	cia2OnRateChange();				// continuous re-arm below uses fresh units
+	cia2ProcessDue( true );
 	cia2MaybeDeliverSynthNMI();
 	cia2RecomputeNMIState();
 }
@@ -581,6 +714,9 @@ void CC64Memory::reset()
 	m_CIA2ICRMask = 0;
 	m_CIA2TACR = m_CIA2TBCR = 0;
 	m_CIA2TALatch = m_CIA2TBLatch = 0xFFFF;
+	m_CIA2TACount = m_CIA2TBCount = 0xFFFF;
+	m_CIA2TAKnown = m_CIA2TBKnown = true;
+	m_CIA2PendUnknown = 0;
 	m_CIA2ICRPolled = false;
 	m_CIA2ICRPending = 0;
 	m_CIA2ArmPending = 0;
@@ -1802,6 +1938,11 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 			}
 			if ( a >= 0xD000 && a < 0xD400 && vicReadRegister == 0x12 )
 				noteVSPRasterAnchor( v );
+			// K544: a turbo program polling the raster (see takeTurboRasterReads).
+			if ( a >= 0xD000 && a < 0xD400
+			     && ( vicReadRegister == 0x12 || vicReadRegister == 0x11 )
+			     && ( m_SelectedEmulatedHz == 0 || m_SelectedEmulatedHz > 1000000u ) )
+				m_TurboRasterReads++;
 			// K525: A READ OF $DC0D ACKNOWLEDGES CIA1 AND CAN RELEASE /IRQ, so
 			// the next interrupt decision needs a pin sample taken after it --
 			// the rule $D019 writes have had since K487, which the CIA never
@@ -1968,6 +2109,14 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 				const bool hadLevel = m_SynthNMIActive || m_CachedNMI;
 				m_SynthNMIActive = false;
 				m_CIA2ICRPending = 0;
+				// K542: the read cleared every chip flag; only a timer still
+				// running unmodelled can set one again (recompute re-marks it).
+				m_CIA2PendUnknown = 0;
+				// K542: ack tail, see cia2FinishArm. Only on fine ticks, where
+				// the next tick is this instruction alone; a batched tick
+				// never crosses a deadline (K526), so it has no tail to trim.
+				if ( m_FineTicks && ( m_CIA2TADeadline || m_CIA2TBDeadline ) )
+					m_CIA2ArmPending |= 0x40;
 				cia2RecomputeNMIState();
 				if ( hadLevel && m_PacingCheckCycles > 1 )
 				{
@@ -1990,6 +2139,13 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 			}
 			return v;
 		}
+
+	case REG_CART_ROML:
+	case REG_CART_ROMH:
+		// The attached cartridge supplies these bytes; shadow RAM and the
+		// floating-bus approximation cannot answer a selected ROM access.
+		noteBusAccess( a, false );
+		return m_C64 ? m_C64->read( a ) : (u8)( a >> 8 );
 
 	case REG_OPEN:
 	default:

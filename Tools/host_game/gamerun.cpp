@@ -13,6 +13,7 @@
 //       build/host/Source/C64/*.o build/host/Source/SuperCPU/*.o \
 //       build/host/Source/Bus/Host/*.o build/host/Source/Video/*.o \
 //       build/host/Source/REU/*.o
+#include "Source/Video/vic_renderer.h"
 #include "Source/SuperCPU/supercpu.h"
 #include "Source/CPU/W65C816/w65c816.h"
 #include "Source/Bus/Host/host_bus.h"
@@ -105,6 +106,8 @@ static bool screenHas( const u8 *ram, const char *needle )
 static CWriteBuffer *g_WB = 0;
 static CW65C816 *g_CPU = 0;
 static CC64Memory *g_Mem = 0;
+static unsigned g_D011Line[ 2 ][ 320 ];
+static CSuperCPU *g_SCPU;
 class CGameBus;
 static CGameBus *g_Bus = 0;
 
@@ -112,6 +115,7 @@ class CGameBus : public CHostBus
 {
 public:
 	u8 cia1Mask = 0;
+	bool joyAlways = false;
 	u8 joy = 0xFF;				// port 2 lines, active low: up 1, down 2, left 4, right 8, fire 16
 	u32 flips = 0;				// $D018 writes seen
 	u32 pendingAtFlipMax = 0;	// undelivered mirror bytes when the program flipped
@@ -170,6 +174,9 @@ public:
 	u32 hudTraced = 0;
 	void writeBurst( const C64BusWrite *writes, u32 count ) override
 	{
+		if ( staleBase != 0xFFFFFFFF ) staleAdvance();
+		if ( staleTrace && ( ( staleFrame + 1 == staleTrace && rasterLine() >= 240 ) || ( staleFrame == staleTrace && rasterLine() < 60 ) ) )
+			printf( "  burst f%u line %u: %u bytes $%04X..$%04X, pending after %u\n", staleFrame, rasterLine(), count, writes[ 0 ].addr, writes[ count - 1 ].addr, g_WB ? g_WB->pending() : 0 );
 		for ( u32 i = 0; i < count; i++ ) regionBytes[ writes[ i ].addr >> 12 ]++;
 		if ( hudTrace && hudTraced < 60 )
 		{
@@ -203,16 +210,116 @@ public:
 		gradLate[ late ]++;
 		gradWrites++;
 	}
+	// Minimal CIA2 timer A so programs that pace themselves by polling $DD0D
+	// (Super Mario Bros 64's frame clock) run on the host bus.
+	u16 c2Latch = 0xFFFF; u64 c2Start = 0; bool c2Run = false, c2OneShot = false; u16 c2Stopped = 0xFFFF; u8 c2ICR = 0;
+	u64 c2Now() const { return g_Mem ? g_Mem->emuNow() + stopCycles : 0; }
+	void c2Update()
+	{
+		if ( !c2Run ) return;
+		const u64 now = c2Now(), per = (u64)c2Latch + 1;
+		if ( now < c2Start + c2Stopped + 1 ) return;		// first underflow after count+1 cycles
+		c2ICR |= 1;
+		const u64 first = c2Start + c2Stopped + 1;
+		if ( c2OneShot ) { c2Run = false; c2Stopped = c2Latch; return; }
+		c2Start = first + ( ( now - first ) / per ) * per; c2Stopped = c2Latch;
+	}
+	u16 c2Count() { c2Update(); if ( !c2Run ) return c2Stopped; const u64 e = c2Now() - c2Start; return (u16)( e > c2Stopped ? 0 : c2Stopped - e ); }
 	u8 read( u16 addr ) override
 	{
+		if ( addr >= 0xD000 && addr < 0xD400 && ( addr & 0x3F ) >= 0x2F ) return 0xFF;	// unused VIC registers: a C64 is not a C128
+		if ( addr == 0xDD0D ) { c2Update(); const u8 v = c2ICR; c2ICR = 0; return v; }
+		if ( addr == 0xDD04 ) return (u8)c2Count();
+		if ( addr == 0xDD05 ) return (u8)( c2Count() >> 8 );
 		if ( addr == 0xDC0D ) return 0x00;
 		// Port A with its DDR at zero is the joystick read; with the DDR
 		// driving columns it is the keyboard scan and nothing is pressed.
-		if ( addr == 0xDC00 && m_Memory[ 0xDC02 ] == 0 ) return joy;
+		if ( addr == 0xDC00 && ( joyAlways || m_Memory[ 0xDC02 ] == 0 ) ) return joy;
 		return CHostBus::read( addr );
+	}
+	// --beamdump: what the VIC actually shows. Each text row's bitmap, matrix
+	// and colour bytes are captured from bus DRAM when the beam reaches that
+	// row (lazily, at the next bus write, which is the only thing that can
+	// change DRAM), and the frame is rendered when the raster wraps.
+	u32 beamFrom = 0xFFFFFFFF, beamTo = 0, beamStep = 1, beamFrame = 0;
+	int beamRow = 0; u16 beamLastLine = 0;
+	u8 beamRAM[ 65536 ]; u8 beamCol[ 1024 ];
+	void beamCapture( int r )
+	{
+		memcpy( beamRAM + 0x4000 + r * 320, m_Memory + 0x4000 + r * 320, 320 );
+		memcpy( beamRAM + 0x6000 + r * 40, m_Memory + 0x6000 + r * 40, 40 );
+		memcpy( beamCol + r * 40, m_Memory + 0xD800 + r * 40, 40 );
+	}
+	void beamEmit()
+	{
+		static const u8 pal[ 16 ][ 3 ] = { {0,0,0},{255,255,255},{136,0,0},{170,255,238},{204,68,204},{0,204,85},{0,0,170},{238,238,119},
+			{221,136,85},{102,68,0},{255,119,119},{51,51,51},{119,119,119},{170,255,102},{0,136,255},{187,187,187} };
+		static u8 px[ VIC_RENDER_WIDTH * VIC_RENDER_HEIGHT ];
+		static u8 zero[ 4096 ];
+		VICRenderState st; memset( &st, 0, sizeof st );
+		st.ram = beamRAM; st.charROM = zero; st.colourRAM = beamCol;
+		st.bankBase = 0x4000; st.screenBase = 0x6000; st.charsetBase = 0x4000; st.bitmapBase = 0x4000;
+		st.vic[ 0x11 ] = 0x3B; st.vic[ 0x16 ] = 0x18; st.vic[ 0x18 ] = 0x80;
+		st.vic[ 0x20 ] = m_Memory[ 0xD020 ]; st.vic[ 0x21 ] = m_Memory[ 0xD021 ];
+		CVICRenderer r; r.render( st, px, VIC_RENDER_WIDTH );
+		char name[ 96 ]; snprintf( name, sizeof name, ".tmp/md-boot-artifact/beam/f%05u.ppm", beamFrame );
+		FILE *f = fopen( name, "wb" ); if ( !f ) return;
+		fprintf( f, "P6\n%d %d\n255\n", VIC_RENDER_WIDTH, VIC_RENDER_HEIGHT );
+		for ( u32 i = 0; i < VIC_RENDER_WIDTH * VIC_RENDER_HEIGHT; i++ ) fwrite( pal[ px[ i ] & 15 ], 1, 3, f );
+		fclose( f );
+	}
+	// --stalerows BASE FIRSTLINE: when the beam reaches each text row, count the
+	// matrix bytes of that row whose bus DRAM copy differs from the CPU's RAM.
+	u32 staleFrom = 0; u32 staleBase = 0xFFFFFFFF, staleFirst = 51, staleFrame = 0, staleEvents = 0;
+	int staleRow = 0; u16 staleLastLine = 0;
+	u32 staleTrace = getenv( "STALE_TRACE_FRAME" ) ? (u32)atoi( getenv( "STALE_TRACE_FRAME" ) ) : 0;
+	u32 hudDbg = 0; u32 hudWriteLine[ 320 ] = { 0 }, hudLastFrame = 0xFFFFFFFF, hudMoveFrames = 0, hudLatePrinted = 0;
+	u32 staleRowBytes[ 25 ] = { 0 }, staleRowFrames[ 25 ] = { 0 };
+	void staleCheck( int r )
+	{
+		if ( staleFrame < staleFrom ) return;
+		u32 n = 0;
+		const u32 base = 0xC000 + ( (u32)( m_Memory[ 0xD018 ] >> 4 ) << 10 );	// bank 3, live matrix
+		for ( u32 i = 0; i < 40; i++ )
+			if ( m_Memory[ ( base + r * 40 + i ) & 0xFFFF ] != g_Mem->m_RAM[ ( base + r * 40 + i ) & 0xFFFF ] ) n++;
+		if ( !n ) return;
+		staleRowBytes[ r ] += n; staleRowFrames[ r ]++;
+		if ( r == 0 && staleEvents++ < 40 )
+			printf( "stale row0: frame %u, %u bytes differ at line %u, pending %u, D018=$%02X\n", staleFrame, n, rasterLine(), g_WB ? g_WB->pending() : 0, m_Memory[ 0xD018 ] );
+	}
+	void staleAdvance()
+	{
+		const u16 line = rasterLine();
+		if ( line < staleLastLine ) { while ( staleRow < 25 ) staleCheck( staleRow++ ); staleRow = 0; staleFrame++; }
+		staleLastLine = line;
+		while ( staleRow < 25 && line >= staleFirst + 8 * (u32)staleRow ) staleCheck( staleRow++ );
+	}
+	void beamAdvance()
+	{
+		const u16 line = rasterLine();
+		if ( line < beamLastLine )
+		{
+			while ( beamRow < 25 ) beamCapture( beamRow++ );
+			if ( beamFrame >= beamFrom && beamFrame < beamTo && ( beamFrame - beamFrom ) % beamStep == 0 ) beamEmit();
+			beamRow = 0; beamFrame++;
+		}
+		beamLastLine = line;
+		while ( beamRow < 25 && line >= 51 + 8 * beamRow ) beamCapture( beamRow++ );
 	}
 	void write( u16 addr, u8 v ) override
 	{
+		if ( beamFrom != 0xFFFFFFFF ) beamAdvance();
+		if ( staleBase != 0xFFFFFFFF ) staleAdvance();
+		if ( addr == 0xDD04 ) { c2Update(); c2Latch = (u16)( ( c2Latch & 0xFF00 ) | v ); }
+		if ( addr == 0xDD05 ) { c2Update(); c2Latch = (u16)( ( c2Latch & 0x00FF ) | ( v << 8 ) ); if ( !c2Run ) c2Stopped = c2Latch; }
+		if ( addr == 0xDD0E )
+		{
+			c2Update();
+			const u16 cur = c2Count();
+			c2OneShot = ( v & 8 ) != 0;
+			c2Stopped = ( v & 0x10 ) ? c2Latch : cur;
+			c2Run = ( v & 1 ) != 0; c2Start = c2Now();
+		}
 		if ( addr == 0xDC0D )
 		{
 			if ( v & 0x80 ) cia1Mask |= ( v & 0x7F ); else cia1Mask &= (u8)~( v & 0x7F );
@@ -252,6 +359,9 @@ public:
 				printf( "flip to $%02X at line %u: owed bitmap %u matrix %u, pending total %u\n",
 				        v, rasterLine(), owedBm, owedSc, g_WB->pending() );
 		}
+		// Raster line at which the bus sees each $D011 value: a split that
+		// lands on the wrong line shows up as a spread here.
+		if ( addr == 0xD011 ) { g_D011Line[ ( v & 0x20 ) ? 0 : 1 ][ rasterLine() % 320 ]++; if ( getenv( "D011_ODD" ) && !( v & 0x20 ) && rasterLine() == (u16)atoi( getenv( "D011_ODD" ) ) ) printf( "D011 text write at line %u in frame %llu\n", rasterLine(), (unsigned long long)g_SCPU->m_FramesRun ); }
 		if ( addr == 0xD018 && slipTrace && splitWrites >= 400 && splitWrites < 406 )
 			printf( "  D018 <- $%02X at line %u (pending %u, flipreq %u, back %u)\n", v, rasterLine(), g_WB ? g_WB->pending() : 0,
 			        g_Mem ? g_Mem->m_RAM[ 0x08 ] : 0, g_Mem ? g_Mem->m_RAM[ 0x0A ] : 0 );
@@ -301,6 +411,15 @@ static void acceptTap( void *ctx, u16 addr )
 {
 	CGameBus *b = (CGameBus *)ctx;
 	if ( !g_Mem || !g_CPU ) return;
+	if ( b->staleTrace && ( ( b->staleFrame + 1 == b->staleTrace && b->rasterLine() >= 240 ) || ( b->staleFrame == b->staleTrace && b->rasterLine() < 60 ) ) )
+	{ static u16 la = 0; static u32 run = 0; if ( addr != (u16)( la + 1 ) && addr != (u16)( la - 1 ) ) { printf( "  accept f%u line %u: $%04X pc $%04X pending %u\n", b->staleFrame, b->rasterLine(), addr, (unsigned)g_CPU->pc(), g_WB->pending() ); } la = addr; (void)run; }
+	if ( b->staleBase != 0xFFFFFFFF && b->staleFrame >= b->staleFrom && ( ( addr >= 0xF000 && addr < 0xF050 ) || ( addr >= 0xF400 && addr < 0xF450 ) ) )
+	{
+		const u16 l = b->rasterLine();
+		if ( l < 320 ) b->hudWriteLine[ l ]++;
+		if ( b->hudDbg++ < 12 || ( b->hudDbg > 4000 && b->hudDbg < 4012 ) ) printf( "hud write $%04X line %u pc $%04X clockHz=%u throttle=%d poll=%d fine=%d c64=%llu\n", addr, l, (unsigned)g_CPU->pc(), g_SCPU->currentClockHz(), (int)g_Mem->iecThrottleActive(), (int)g_Mem->iecPollActive(), (int)g_Mem->fineTicksFlag(), (unsigned long long)g_Mem->emuNow() );
+		if ( b->hudLastFrame != b->staleFrame ) { b->hudLastFrame = b->staleFrame; b->hudMoveFrames++; if ( l >= 30 && l < 240 && b->hudLatePrinted++ < 30 ) printf( "late HUD move: frame %u line %u pc $%04X\n", b->staleFrame, l, (unsigned)g_CPU->pc() ); }
+	}
 	const u8 d18 = b->m_Memory[ 0xD018 ];
 	if ( d18 != 0x70 && d18 != 0xF8 ) return;
 	const u16 line = b->rasterLine();
@@ -330,6 +449,8 @@ int main( int argc, char **argv )
 	u32 benchFrames = 0;		// --bench N: time N frames after RUN, no analysis
 	bool trace = false, fly = false, stats = false;
 	u32 watchFrom = 0xFFFFFFFF, budget = 0xFFFFFFFF, renderFrom = 0xFFFFFFFF, stopTenths = 0;
+	u32 beamFrom = 0xFFFFFFFF, beamTo = 0, beamStep = 1, pollCapArg = 0xFFFFFFFF;
+	u32 staleBaseArg = 0xFFFFFFFF, staleFirstArg = 51, staleFromArg = 0; const char *joyScript = 0;	// --joyscript "F:HH,F:HH": port-2 value from frame F on
 	u32 chunk = 0xFFFFFFFF; bool yield = true, ahead = true, slipTrace = false, deep = true, hudTrace = false, ntsc = false;
 	for ( int i = 2; i < argc; i++ )
 	{
@@ -345,9 +466,13 @@ int main( int argc, char **argv )
 		if ( !strcmp( argv[ i ], "--noyield" ) ) { yield = false; continue; }
 		if ( !strcmp( argv[ i ], "--sliptrace" ) ) { slipTrace = true; continue; }
 		if ( !strcmp( argv[ i ], "--nodeep" ) ) { deep = false; continue; }
+		if ( !strcmp( argv[ i ], "--stalerows" ) && i + 2 < argc ) { staleBaseArg = (u32)strtoul( argv[ ++i ], 0, 16 ); staleFirstArg = (u32)atoi( argv[ ++i ] ); if ( getenv( "STALE_FROM" ) ) staleFromArg = (u32)atoi( getenv( "STALE_FROM" ) ); continue; }
+		if ( !strcmp( argv[ i ], "--joyscript" ) && i + 1 < argc ) { joyScript = argv[ ++i ]; continue; }
 		if ( !strcmp( argv[ i ], "--hudtrace" ) ) { hudTrace = true; continue; }
 		if ( !strcmp( argv[ i ], "--ntsc" ) ) { ntsc = true; continue; }
 		if ( !strcmp( argv[ i ], "--noahead" ) ) { ahead = false; continue; }
+		if ( !strcmp( argv[ i ], "--pollcap" ) && i + 1 < argc ) { pollCapArg = (u32)atoi( argv[ ++i ] ); continue; }
+		if ( !strcmp( argv[ i ], "--beamdump" ) && i + 3 < argc ) { beamFrom = (u32)atoi( argv[ ++i ] ); beamTo = (u32)atoi( argv[ ++i ] ); beamStep = (u32)atoi( argv[ ++i ] ); continue; }
 		if ( !strcmp( argv[ i ], "--lbl" ) && i + 1 < argc ) lblPath = argv[ ++i ];
 		else if ( !strcmp( argv[ i ], "--frames" ) && i + 1 < argc ) frames = (u32)atoi( argv[ ++i ] );
 		else if ( !strcmp( argv[ i ], "--rom" ) && i + 1 < argc ) romPath = argv[ ++i ];
@@ -376,6 +501,9 @@ int main( int argc, char **argv )
 	bus.stopTenths = stopTenths;
 	bus.slipTrace = slipTrace;
 	bus.hudTrace = hudTrace;
+	bus.staleBase = staleBaseArg; bus.staleFirst = staleFirstArg; bus.staleFrom = staleFromArg;
+	atexit( []{ if ( g_Bus->staleBase == 0xFFFFFFFF ) return; printf( "HUD row CPU writes by bus raster line (%u frames with a move):", g_Bus->hudMoveFrames ); for ( int l = 0; l < 320; l++ ) if ( g_Bus->hudWriteLine[ l ] ) printf( " %d:%u", l, g_Bus->hudWriteLine[ l ] ); printf( "\n" ); printf( "stale rows over %u frames (row:frames/bytes):", g_Bus->staleFrame ); for ( int r = 0; r < 25; r++ ) if ( g_Bus->staleRowFrames[ r ] ) printf( " %d:%u/%u", r, g_Bus->staleRowFrames[ r ], g_Bus->staleRowBytes[ r ] ); printf( "\n" ); } );
+	bus.beamFrom = beamFrom; bus.beamTo = beamTo; bus.beamStep = beamStep ? beamStep : 1;
 	bus.setRasterClock( Src::now, &scpu.memory() );
 	g_WB = &scpu.writeBuffer();
 	g_WB->m_AcceptTap = acceptTap;
@@ -383,12 +511,18 @@ int main( int argc, char **argv )
 	if ( budget != 0xFFFFFFFF ) scpu.setMirrorDisplayBudget( budget );
 	if ( chunk != 0xFFFFFFFF ) scpu.setMirrorDisplayChunk( chunk );
 	scpu.setMirrorIRQYield( yield );
+	if ( pollCapArg != 0xFFFFFFFF ) scpu.setMirrorPollCap( pollCapArg );
+	g_SCPU = &scpu;
 	scpu.setMirrorActiveAhead( ahead );
 	scpu.setMirrorDeepBorder( deep );
 
 	CW65C816 *cpu = scpu.core65816();
 	g_CPU = cpu;
 	g_Mem = &scpu.memory();
+	atexit( []{ printf( "poller until frame %llu of %llu; ", (unsigned long long)g_SCPU->m_PollHeavyUntil, (unsigned long long)g_SCPU->m_FramesRun ); printf( "\n" ); } );
+	atexit( []{ printf( "pollcap: bytes=%u capped-opportunities=%llu\n", g_SCPU->m_MirrorPollCap, (unsigned long long)g_SCPU->m_PollCapOpportunities ); } );
+	atexit( []{ for ( int k = 0; k < 2; k++ ) { printf( "$D011 %s written at bus raster line:", k ? "text" : "bitmap" ); for ( int l = 0; l < 320; l++ ) if ( g_D011Line[ k ][ l ] ) printf( " %d:%u", l, g_D011Line[ k ][ l ] ); printf( "\n" ); } } );
+	atexit( []{ printf( "cia2 counter resumes (K539 path): %llu, synth NMIs %llu\n", (unsigned long long)g_Mem->m_CIA2CountResumes, (unsigned long long)g_Mem->m_SynthNMIsDelivered ); } );
 	CC64Memory &mem = scpu.memory();
 
 	// ---- boot to READY -------------------------------------------------------
@@ -548,6 +682,19 @@ int main( int argc, char **argv )
 			if ( f >= 500 ) j &= (u8)~0x05;
 			bus.joy = j;
 		}
+		if ( joyScript )
+		{
+			u8 j = 0xFF;
+			for ( const char *q = joyScript; q && *q; )
+			{
+				const u32 at = (u32)strtoul( q, (char **)&q, 10 );
+				if ( *q != ':' ) break;
+				const u8 val = (u8)strtoul( q + 1, (char **)&q, 16 );
+				if ( f >= at ) j = val;
+				if ( *q == ',' ) q++;
+			}
+			bus.joy = j; bus.joyAlways = true;
+		}
 		if ( pressFrame != 0xFFFFFFFF )
 			{
 			const u32 per = getenv( "GAMERUN_PRESS_PERIOD" ) ? (u32)atoi( getenv( "GAMERUN_PRESS_PERIOD" ) ) : 0;
@@ -555,7 +702,9 @@ int main( int argc, char **argv )
 			bus.m_Memory[ 0xDC01 ] = on ? pressValue : 0xFF;
 		}
 		const u32 flipsBefore = bus.flips; const u32 pendBefore = bus.pendingAtFlipMax;
+		const u64 rdefBefore = scpu.m_RasterDeferred;
 		scpu.runFrame();
+		if ( getenv( "GATE_TRACE" ) && f >= 1005 && f < 1035 ) printf( "gate f%u: pending=%u iecBusActive=%d iecPoll=%d throttle=%d rdefer+=%llu busline=%u\n", f, scpu.writeBuffer().pending(), (int)mem.iecBusActive(), (int)mem.iecPollActive(), (int)mem.iecThrottleActive(), (unsigned long long)( scpu.m_RasterDeferred - rdefBefore ), bus.rasterLine() );
 		if ( getenv( "GAMERUN_DUMP" ) && f == (u32)atoi( getenv( "GAMERUN_DUMP_FRAME" ) ? getenv( "GAMERUN_DUMP_FRAME" ) : "0" ) )
 		{
 			FILE *df = fopen( getenv( "GAMERUN_DUMP" ), "wb" );

@@ -24,7 +24,8 @@ CM6502::CM6502()
 	: m_A( 0 ), m_X( 0 ), m_Y( 0 ), m_S( 0xFD ), m_P( M6502_U | M6502_I ),
 	  m_PC( 0 ), m_Jammed( false ), m_RMWDummyWrite( true ),
 	  m_Bus( 0 ), m_Cycles( 0 ), m_RunBreak( false ),
-	  m_NMIPrevLevel( false ), m_NMIPending( false )
+	  m_NMIPrevLevel( false ), m_NMIPending( false ),
+	  m_IOldValid( false ), m_IOld( 0 )
 {
 }
 
@@ -36,6 +37,7 @@ void CM6502::reset()
 	m_Jammed = false;
 	m_NMIPrevLevel = false;
 	m_NMIPending = false;
+	m_IOldValid = false;
 	m_RunBreak = false;
 	m_Cycles = 0;
 	m_PC = rd16( M6502_VEC_RESET );
@@ -180,6 +182,10 @@ u32 CM6502::step()
 		return 1;
 	}
 
+	// K550: the I this boundary is polled with -- see m_IOld.
+	const u8 pollI = m_IOldValid ? m_IOld : (u8)( m_P & M6502_I );
+	m_IOldValid = false;
+
 	// NMI is edge triggered, IRQ is level triggered.
 	bool nmiLevel = m_Bus->nmiAsserted();
 	if ( nmiLevel && !m_NMIPrevLevel )
@@ -195,7 +201,7 @@ u32 CM6502::step()
 		return c;
 	}
 
-	if ( !( m_P & M6502_I ) && m_Bus->irqAsserted() )
+	if ( !pollI && m_Bus->irqAsserted() )
 	{
 		u32 c = serviceIRQ();
 		m_Cycles += c;
@@ -261,7 +267,7 @@ u32 CM6502::step()
 	case 0x48: push( m_A ); break;											// PHA
 	case 0x08: push( (u8)( m_P | M6502_B | M6502_U ) ); break;				// PHP
 	case 0x68: m_A = pop(); setZN( m_A ); break;							// PLA
-	case 0x28: m_P = (u8)( ( pop() & ~M6502_B ) | M6502_U ); break;			// PLP
+	case 0x28: { const u8 o = m_P; m_P = (u8)( ( pop() & ~M6502_B ) | M6502_U ); noteIChange( o ); } break;			// PLP
 
 	// --- logic -----------------------------------------------------------
 	case 0x29: m_A &= fetch();          setZN( m_A ); break;				// AND #
@@ -444,9 +450,12 @@ u32 CM6502::step()
 
 	case 0x20:																// JSR abs
 		{
-			u16 target = fetch16();
-			push16( (u16)( m_PC - 1 ) );
-			m_PC = target;
+			// NMOS reads the high operand only after both stack writes. The
+			// operand can alias the stack, so fetching it early changes target.
+			const u8 lo = fetch();
+			push16( m_PC );
+			const u8 hi = fetch();
+			m_PC = (u16)( lo | ( (u16)hi << 8 ) );
 		}
 		break;
 
@@ -477,8 +486,8 @@ u32 CM6502::step()
 	// --- flags -----------------------------------------------------------
 	case 0x18: m_P = (u8)( m_P & ~M6502_C ); break;							// CLC
 	case 0x38: m_P |= M6502_C;               break;							// SEC
-	case 0x58: m_P = (u8)( m_P & ~M6502_I ); break;							// CLI
-	case 0x78: m_P |= M6502_I;               break;							// SEI
+	case 0x58: { const u8 o = m_P; m_P = (u8)( m_P & ~M6502_I ); noteIChange( o ); } break;							// CLI
+	case 0x78: { const u8 o = m_P; m_P |= M6502_I; noteIChange( o ); } break;							// SEI
 	case 0xB8: m_P = (u8)( m_P & ~M6502_V ); break;							// CLV
 	case 0xD8: m_P = (u8)( m_P & ~M6502_D ); break;							// CLD
 	case 0xF8: m_P |= M6502_D;               break;							// SED

@@ -49,6 +49,13 @@ bool CFastRAM::init( u32 megabytes )
 	m_Size = 0;
 	m_Mask = 0;
 	m_DecodeMask = 0;
+	// Early exits (no card or allocation failure) must leave an inert
+	// decoder and no read-ahead reference to the freed allocation.
+	m_Rule = RULE_NONE;
+	m_Aperture = 0;
+	m_LatchCell = 0;
+	m_LatchValue = 0;
+	m_LatchIsCell = false;
 
 	// Round down to a size the hardware would actually accept.
 	u32 mb;
@@ -91,6 +98,22 @@ void CFastRAM::setConfig( u8 value )
 	m_DecodeMask = decoded ? decoded - 1 : 0;
 	m_RowMask = ~( rowBytes - 1 );
 	m_LastCell = 0;
+
+	// K536: see the note in fast_ram.h. Measured for 16MB fitted only.
+	m_Rule = RULE_NONE;
+	m_Aperture = m_Size;
+	if ( m_Size == ( 16u << 20 ) )
+	{
+		switch ( value & 7 )
+		{
+		case 0: m_Rule = RULE_CFG0;   m_Aperture =  1u << 20; break;
+		case 1: m_Rule = RULE_A12;    m_Aperture =  4u << 20; break;
+		case 2: m_Rule = RULE_A12;    m_Aperture =  8u << 20; break;
+		case 3: m_Rule = RULE_A12;    m_Aperture = 16u << 20; break;
+		case 4: break;
+		default: m_Rule = RULE_DROP23; m_Aperture = 16u << 20; break;
+		}
+	}
 }
 
 u32 CFastRAM::accessPenaltyHalfCycles( u32 offset, bool write )

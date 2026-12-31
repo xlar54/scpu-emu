@@ -129,7 +129,7 @@ void CREU::reset()
 	m_C64Shadow = 0;
 	m_REUShadow = 0;
 	m_LengthShadow = 0;
-	m_IRQPending = false;
+	setIRQPending( false );
 	m_EndOfBlock = false;
 	m_Fault = false;
 	m_PendingFF00 = false;
@@ -164,7 +164,7 @@ bool CREU::read( u16 addr, u8 &value )
 		// Reading the status register CLEARS the three event bits. That is
 		// the whole acknowledge mechanism -- there is no separate write to
 		// dismiss them -- so this side effect is load-bearing, not tidiness.
-		m_IRQPending = false;
+		setIRQPending( false );
 		m_EndOfBlock = false;
 		m_Fault = false;
 		return true;
@@ -383,7 +383,7 @@ void CREU::finishTransfer( bool fault )
 	{
 		if ( ( m_EndOfBlock && ( m_IRQMask & REU_IRQ_ON_END ) )
 		  || ( fault && ( m_IRQMask & REU_IRQ_ON_FAULT ) ) )
-			m_IRQPending = true;
+			setIRQPending( true );
 	}
 
 	// The execute bit clears itself when the transfer completes, which is how

@@ -89,6 +89,11 @@ public:
 	bool init( u8 reuSizeSelector );
 
 	void attachHost( IREUHost *host ) { m_Host = host; }
+	// K550 (CODEX): the unit's /IRQ output. The hook is called whenever the
+	// level changes; without it the pending bit was visible only in $DF00.
+	typedef void ( *IRQHook )( void *context, bool level );
+	void setIRQHook( IRQHook hook, void *context ) { m_IRQHook = hook; m_IRQHookContext = context; }
+	bool irqLevel() const { return m_IRQPending; }
 
 	bool present() const   { return m_Size != 0; }
 	// Bank-register bits the fitted size actually decodes. A 128K unit needs
@@ -175,6 +180,14 @@ private:
 	// Status bits 7/6/5, held apart from the read-only size and version bits
 	// because reading the register clears these three and nothing else.
 	bool m_IRQPending;
+	IRQHook m_IRQHook = 0;
+	void *m_IRQHookContext = 0;
+	void setIRQPending( bool level )
+	{
+		if ( level == m_IRQPending ) return;
+		m_IRQPending = level;
+		if ( m_IRQHook ) m_IRQHook( m_IRQHookContext, level );
+	}
 	bool m_EndOfBlock;
 	bool m_Fault;
 

@@ -56,6 +56,8 @@ public:
 	virtual bool onRamWrite( u16 addr, u8 value ) = 0;
 	// A raw SRAM alias can change shadow RAM without mirroring or port effects.
 	virtual void onUnmirroredShadowWrite( u16 addr ) { (void)addr; }
+	// Cold urgent RAM path must obey the same delivery policy as queued RAM.
+	virtual bool allowImmediateRamWrite( u16 addr ) const { (void)addr; return true; }
 
 	// --- THE MIRROR FLOOR: an inline necessary condition for onRamWrite ---
 	//
@@ -1152,7 +1154,7 @@ public:
 			const u8 delivered = relocPointerValue( v );
 			bool physical = true;
 			const u16 target = vicPhysicalAddress( a, physical );
-			if ( physical )
+			if ( physical && ( !m_Mirror || m_Mirror->allowImmediateRamWrite( a ) ) )
 			{
 				if ( m_RAMUnderIOAccessible
 				     && target >= 0xD000 && target <= 0xDFFF )
@@ -1754,7 +1756,7 @@ public:
 			m_PinIRQPrev = irq;
 			// K517: a repaired raster interrupt is a level the hardware would
 			// have shown; it stays until interruptContext() sees it taken.
-			m_CachedIRQ = irq || m_SynthIRQ;
+			m_CachedIRQ = irq || m_SynthIRQ || m_ExternalIRQ;
 
 			// While a CIA2 timer NMI is armed, the TIMERS own the NMI line:
 			// delivery is synthetic, at the deadline the emulated clock
@@ -1790,6 +1792,24 @@ public:
 	// (continuous) or disarms (one-shot) the model.
 	void ciaTimerNMIDue();
 	inline bool irqFast() { refreshInterruptsIfDue(); return m_CachedIRQ; }
+	// K550 (CODEX): EXTERNAL DMA AT $0000/$0001 IS NOT THE CPU PORT. The 6510
+	// port lives inside the processor; an REU drives the bus itself, so its
+	// bytes at those two addresses are the RAM cells underneath. A stash
+	// must not read the port and a fetch must not rebank the machine.
+	u8 dmaRead8( u16 a ) { return a <= 1 ? m_RAM[ a ] : read8( a ); }
+	void dmaWrite8( u16 a, u8 v )
+	{
+		if ( a <= 1 ) { mirrorRamWrite( a, v ); m_RAM[ a ] = v; }
+		else write8( a, v );
+	}
+	// K550 (CODEX): an interrupt source the Pi emulates and the C64 bus does
+	// not carry (the REU). A level, OR-ed into the cached line like m_SynthIRQ.
+	void setExternalIRQ( bool level )
+	{
+		m_ExternalIRQ = level;
+		m_CachedIRQ = m_PinIRQPrev || m_SynthIRQ || m_ExternalIRQ;
+	}
+	bool m_ExternalIRQ = false;
 	inline bool nmiFast() { refreshInterruptsIfDue(); return m_CachedNMI; }
 
 	// The core samples NMI and IRQ back to back on every instruction; this
@@ -2333,6 +2353,16 @@ public:
 	// cycles are in. Bit 0 = timer A, bit 1 = timer B.
 	u8   m_CIA2ArmPending = 0;
 	u16  m_CIA2TALatch = 0xFFFF, m_CIA2TBLatch = 0xFFFF;
+	// K539: the counters, as distinct from the reload latches. Meaningful
+	// while the timer is stopped; a running timer's count is its deadline.
+	// m_CIA2ArmPending also carries STOP (0x04/0x08) and LOAD (0x10/0x20).
+	u16  m_CIA2TACount = 0xFFFF, m_CIA2TBCount = 0xFFFF;
+	u64  m_CIA2CountResumes = 0;
+	// K540: false once a timer has run on CNT/cascade input, until reloaded.
+	bool m_CIA2TAKnown = true, m_CIA2TBKnown = true;
+	// K542: chip-side pending bits the model may have missed; see
+	// cia2RecomputeNMIState. m_CIA2ArmPending 0x40 = ICR ack tail.
+	u8   m_CIA2PendUnknown = 0;
 	u64  m_CIA2TADeadline = 0, m_CIA2TBDeadline = 0;	// emu-cycle underflow, 0=off
 	u64  m_CIA2NMIDeadline = 0;			// min armed deadline: the hot-path fast-out
 	u64  m_CIA2FactorInUse = 1;			// emu-cycles-per-C64-cycle the deadlines are in
@@ -2397,6 +2427,8 @@ public:
 	void cia2MaybeDeliverSynthNMI();
 	// Anchor a START recorded by cia2TimerWrite; see m_CIA2ArmPending.
 	void cia2FinishArm();
+	void cia2PauseTimer( u64 &deadline, u16 &count, u16 latch );
+	void cia2ProcessDue( bool latch );
 	// Serial-port reads sustain the 1MHz hold with a short top-up, matching
 	// the real SuperCPU's access-triggered auto-slow. Mirror suppression is
 	// NOT touched by polls; see the implementation.
@@ -3158,6 +3190,17 @@ public:
 	u64 m_VSPStallEventsAtLast = 0;		// VSPTimingEvent::baStallEvents
 private:
 	void noteVSPRasterAnchor( u8 raster );
+	// K544: guest reads of $D011/$D012 made at turbo since the scheduler last
+	// asked. Two or more in one guest run is a poll loop waiting for a line
+	// (Metal Dust's crack intro: CMP $D012 / BNE for the one line where it
+	// reads 0); the frame loop then keeps every mirror stop shorter than a
+	// raster line so the poll cannot be made to miss it.
+public:
+	u32 m_TurboRasterReads = 0;
+	u32 takeTurboRasterReads() { const u32 n = m_TurboRasterReads; m_TurboRasterReads = 0; return n; }
+	// K548: host clocks per physical C64 cycle (0 when the bus has no clock).
+	u64 hostPerC64Cycle() const { return m_HostPerEmuQ16Slow >> 16; }
+private:
 	// Decide what $D011 bit 7 must be for a guest read whose physical sample
 	// came back with that bit SET.  Out of line on purpose: it is reached only
 	// by a $D011 read that claims bit 8, which is 7 lines in 263 on NTSC, and

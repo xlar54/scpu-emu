@@ -85,6 +85,7 @@ class CSuperCPUMemoryMap;
 #define W65_PEND_NMI     4
 #define W65_PEND_SAMPLE  8
 #define W65_PEND_IRQLINE 16
+#define W65_PEND_IOLD    32		// K543: next IRQ test uses m_IPrev
 
 class CW65C816 : public ICpu
 {
@@ -126,7 +127,10 @@ public:
 	u32  stepNoTick();
 	u64  run( u64 nCycles ) override;
 	void requestRunBreak() override { m_RunBreak = true; }
-	bool irqEnabled() const override { return ( m_P & 0x04 ) == 0; }
+	// K543/K544 (CODEX): the I the NEXT prologue will test, which is the
+	// previous I for one instruction after CLI/SEI/PLP/REP/SEP change it.
+	bool irqEnabled() const override
+	{ return ( ( m_Pending & W65_PEND_IOLD ) ? m_IPrev : ( m_P & 0x04 ) ) == 0; }
 	u64  cycles() const override { return m_Cycles; }
 	scpu_addr_t pc() const override { return ( (u32)m_PBR << 16 ) | m_PC; }
 	u16  stackPointer() const override { return m_S; }
@@ -335,12 +339,22 @@ private:
 	// underlying members (m_Stopped, m_Waiting, m_NMIPending) stay
 	// authoritative; this byte is derived state, rebuilt by rebuildPending().
 	u8       m_Pending;
+	u8       m_IPrev = 0;		// K543: I before the instruction that changed it
+	inline void noteIChange( u8 oldI )
+	{
+		if ( ( m_P ^ oldI ) & W65_I )
+		{
+			m_IPrev = oldI;
+			m_Pending |= W65_PEND_IOLD;
+		}
+	}
 
 	void rebuildPending()
 	{
 		m_Pending = (u8)( ( m_Stopped    ? W65_PEND_STOPPED : 0 )
 		                | ( m_Waiting    ? W65_PEND_WAITING : 0 )
 		                | ( m_NMIPending ? W65_PEND_NMI     : 0 )
+		                | ( m_Pending & W65_PEND_IOLD )	// K543: survives step/run entry
 		                | W65_PEND_SAMPLE );
 	}
 	u32 stepInner();

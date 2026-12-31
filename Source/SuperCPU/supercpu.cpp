@@ -463,6 +463,11 @@ void CSuperCPU::enablePhysicalMirror()
 
 // $FF00 is ordinary RAM, so the trigger cannot arrive through the I/O
 // interceptor. The memory layer calls this on every write to that address.
+void CSuperCPU::reuIRQTrampoline( void *context, bool level )
+{
+	( (CSuperCPU *)context )->m_Memory.setExternalIRQ( level );
+}
+
 void CSuperCPU::reuFF00Trampoline( void *context )
 {
 	( (CSuperCPU *)context )->m_REU.noteFF00Write();
@@ -486,6 +491,7 @@ bool CSuperCPU::init( IC64Bus *bus, SCPUCoreType core, u32 simmMB,
 	m_REU.init( reuSize );
 	m_REUHost.attach( &m_Memory );
 	m_REU.attachHost( &m_REUHost );
+	m_REU.setIRQHook( &CSuperCPU::reuIRQTrampoline, this );	// K550
 	m_REUInterceptor.attach( &m_REU );
 	m_IOChain.attach( &m_Registers, &m_REUInterceptor );
 	m_Memory.setIOInterceptor( &m_IOChain );
@@ -656,6 +662,9 @@ void CSuperCPU::reset()
 	// now would be an unbounded burst at an arbitrary raster position, followed
 	// immediately by clearing the shadow anyway.
 	m_WriteBuffer.discard();
+	// Cancel the previous program's armed DMA and event flags. Expansion RAM
+	// itself survives this reset, as it does in CREU's standalone reset path.
+	m_REU.reset();
 	m_FrameTickDebt = 0;
 	m_DisplayScrubPhaseStart = 0;
 	m_DisplayScrubPhaseOn = m_DisplayScrubEnabled
@@ -731,6 +740,14 @@ void CSuperCPU::reset()
 	// policy. Do not override it out of band: the value reported at $D0B3/$D0B4
 	// and the policy actually used by the buffer must remain the same state.
 	m_WriteBuffer.resetStats();
+
+	// K542: the registers just returned to their power-on speed, but the
+	// memory layer still held the previous program's rate (and the clock
+	// factors CC64Memory::reset() latched from it). runFrame() repaired that
+	// before the first instruction; a caller stepping the core directly ran
+	// the C64 clock and CIA2 timers 20x fast after a 1 MHz program.
+	if ( m_Bus )
+		m_Memory.setPacing( m_Bus->hostCyclesPerSec(), currentClockHz() );
 
 	m_Memory.resyncPacing();
 
@@ -1712,7 +1729,27 @@ u64 CSuperCPU::runFrame()
 	// raster-timed CPU code remains stopped.
 	const u32 transferPerOpportunity = displayPerOpportunity
 	                                 ? displayPerOpportunity : 64;
-
+	// K544: see CC64Memory::takeTurboRasterReads. Sampled once after every
+	// guest run; the flush sites below clamp their budgets through capped().
+	bool pollCap = false;
+	auto notePoll = [&]()
+	{
+		const u32 reads = m_Memory.takeTurboRasterReads();
+		// K549: the cap is for a program that POLLS the raster. Super Mario
+		// Bros 64's interrupt handlers read $D011/$D012 two to seven times in a
+		// run and are not polling, yet the two-read rule capped their HUD redraw
+		// to 20 bytes an opportunity with ~200 queued and a handful of border
+		// opportunities left. Metal Dust's poll loop makes 32 or more a run
+		// (host histogram). So a run of eight or more marks the program a
+		// poller for the next four frames, and only a poller is capped -- by
+		// the original two-read rule, because simply raising the threshold put
+		// one Metal Dust split a line late in 3430 frames.
+		if ( reads >= 8 ) m_PollHeavyUntil = m_FramesRun + 4;
+		pollCap = m_MirrorPollCap != 0 && reads >= 2 && m_FramesRun < m_PollHeavyUntil;
+		if ( pollCap ) m_PollCapOpportunities++;
+	};
+	auto capped = [&]( u32 bytes ) -> u32
+	{ return ( pollCap && bytes > m_MirrorPollCap ) ? m_MirrorPollCap : bytes; };
 	while ( ticksUsed < frameTicks )
 	{
 		const u32 scrubBitmapBase = m_Memory.activeBitmapBase();
@@ -1733,6 +1770,7 @@ u64 CSuperCPU::runFrame()
 		m_Memory.noteGuestResumed();
 		const u64 ran = m_CPU->run( budget );
 		m_Memory.noteGuestStopped();
+		notePoll();
 		executed += ran;
 		ticksUsed += ran * ticksPerCycle;
 		// The first serial edge requests a run break, so this observes the
@@ -1777,20 +1815,20 @@ u64 CSuperCPU::runFrame()
 			// memory layer plumbed through a function that takes an IC64Bus.
 			m_Memory.noteGuestStopCause( SCPU_GUEST_STOP_FLUSH );
 			flushMirrorsRasterAware( m_WriteBuffer, *m_Bus, sig,
-			                         displayPerOpportunity,
-			                         transferPerOpportunity,
-			                         SCPU_MIRROR_SCREEN_BYTES_PER_OPPORTUNITY,
+			                         capped( displayPerOpportunity ),
+			                         capped( transferPerOpportunity ),
+			                         capped( SCPU_MIRROR_SCREEN_BYTES_PER_OPPORTUNITY ),
 			                         m_Memory.m_VICRegShadow,
 			                         m_Memory.activeScreenBase(),
 			                         m_Memory.activeBitmapBase(),
 			                         stageMapRefresh,
 			                         m_MirrorDisplayChunk,
 			                         m_MirrorIRQYield, m_CPU->irqEnabled(),
-			                         ( m_MirrorDeepBorder
+			                         capped( ( m_MirrorDeepBorder
 			                           && currentClockHz() == SCPU_TURBO_HZ
 			                           && !m_Memory.iecThrottleActive() )
 			                           ? SCPU_MIRROR_DEEP_BORDER_BYTES_PER_OPPORTUNITY
-			                           : transferPerOpportunity,
+			                           : transferPerOpportunity ),
 			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
 			                         m_MirrorActiveAhead, m_Memory );
 		}
@@ -1862,9 +1900,57 @@ u64 CSuperCPU::runFrame()
 			const u32 clockHz = m_Memory.iecThrottleActive()
 			                  ? SCPU_NORMAL_HZ : currentClockHz();
 			const u32 ticksPerCycle = SCPU_TURBO_HZ / clockHz;
+			// K545: THE APPROACH IS MEASURED IN C64 TIME, NOT IN CPU CYCLES.
+			// approachTicks assumes every turbo cycle is a twentieth of a C64
+			// cycle. An I/O access is a whole one, so a guest that spends the
+			// approach polling a chip register covers about twice the distance:
+			// Super Mario Bros 64 waits for its frame timer on $DD0D, and a run
+			// that set off at line 113 for the border at 251 arrived at line 52
+			// of the NEXT frame (host trace, 127362 cycles). The border was
+			// skipped whole, so the HUD row the game rewrites at line 248 was
+			// still queued when the beam drew it: one field with the HUD a
+			// character out of place at a scroll step. Run in slice-sized
+			// pieces and stop when the emulated C64 clock has covered the
+			// distance. A piece that returns short is a speed change, which
+			// ends the approach exactly as it ended the single run before.
+			//
+			// K548: AND IN REAL TIME, WHERE THE BUS HAS A CLOCK. On the card a
+			// physical $DD0D read takes longer than the model charges, so the
+			// emulated clock falls behind the beam through exactly this loop:
+			// the K547 log shows approaches from lines 85/110/171 that had
+			// covered only 1883-2582 emulated cycles when the VSP handler's
+			// $D07A ended them at line 52 of the next frame -- every one of the
+			// three remaining misses in 706 frames. The host clock is the beam.
+			// Quarter-slice pieces keep the overshoot to a few lines there.
+			const u64 approachC64 = (u64)linesToGo
+			                      * (u64)c64CyclesPerLine( sig.video );
+			const u64 approachFrom = m_Memory.emuNow();
+			const u64 hostPerC64 = m_Bus->hostCyclesPerSec()
+			                     ? m_Memory.hostPerC64Cycle() : 0;
+			const u64 hostFrom = hostPerC64 ? m_Bus->hostCycles() : 0;
+			const u64 hostSpan = approachC64 * hostPerC64;
+			u64 pieceMax = ( sliceTicks / 4 + ticksPerCycle - 1 ) / ticksPerCycle;
+			if ( pieceMax == 0 ) pieceMax = 1;
+			u64 ran = 0;
 			m_Memory.noteGuestResumed();
-			const u64 ran = m_CPU->run( approachTicks / ticksPerCycle );
+			for ( ;; )
+			{
+				const u64 covered = m_Memory.emuNow() - approachFrom;
+				if ( covered >= approachC64 || ran * ticksPerCycle >= approachTicks )
+					break;
+				if ( hostPerC64 && m_Bus->hostCycles() - hostFrom >= hostSpan )
+					break;
+				u64 piece = ( ( approachC64 - covered )
+				              * ( SCPU_TURBO_HZ / SCPU_NORMAL_HZ ) ) / ticksPerCycle;
+				if ( piece > pieceMax ) piece = pieceMax;
+				if ( piece == 0 ) piece = 1;
+				const u64 did = m_CPU->run( piece );
+				ran += did;
+				if ( did < piece )
+					break;
+			}
 			m_Memory.noteGuestStopped();
+			notePoll();
 			executed += ran;
 			m_FrameTickDebt += ran * ticksPerCycle;
 			updateIECEpochDiagnostic();
@@ -1880,20 +1966,20 @@ u64 CSuperCPU::runFrame()
 				m_WriteBuffer, m_Memory, *m_Bus );
 			m_Memory.noteGuestStopCause( SCPU_GUEST_STOP_FLUSH );
 			flushMirrorsRasterAware( m_WriteBuffer, *m_Bus, sig,
-			                         displayPerOpportunity,
-			                         transferPerOpportunity,
-			                         SCPU_MIRROR_SCREEN_BYTES_PER_OPPORTUNITY,
+			                         capped( displayPerOpportunity ),
+			                         capped( transferPerOpportunity ),
+			                         capped( SCPU_MIRROR_SCREEN_BYTES_PER_OPPORTUNITY ),
 			                         m_Memory.m_VICRegShadow,
 			                         m_Memory.activeScreenBase(),
 			                         m_Memory.activeBitmapBase(),
 			                         stageMapRefresh,
 			                         m_MirrorDisplayChunk,
 			                         m_MirrorIRQYield, m_CPU->irqEnabled(),
-			                         ( m_MirrorDeepBorder
+			                         capped( ( m_MirrorDeepBorder
 			                           && currentClockHz() == SCPU_TURBO_HZ
 			                           && !m_Memory.iecThrottleActive() )
 			                           ? SCPU_MIRROR_DEEP_BORDER_BYTES_PER_OPPORTUNITY
-			                           : transferPerOpportunity,
+			                           : transferPerOpportunity ),
 			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
 			                         m_MirrorActiveAhead, m_Memory );
 
@@ -1923,7 +2009,7 @@ u64 CSuperCPU::runFrame()
 					if ( linesLeft >= 12 )
 					{
 						m_Memory.noteGuestStopCause( SCPU_GUEST_STOP_SWEEP );
-						m_WriteBuffer.resyncSweep( transferPerOpportunity );
+						m_WriteBuffer.resyncSweep( capped( transferPerOpportunity ) );
 					}
 				}
 			}
