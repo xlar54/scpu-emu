@@ -866,9 +866,233 @@ static void scpuHoldC128FreezeDiagnostic( CSuperCPU *scpu )
 
 static void scpuUpdateVideoSelection( CSuperCPU *scpu );
 
+// --- K567: unattended benchmark ------------------------------------------------
+// Every timing question on this card is answered by running a program on the
+// machine and reading numbers off the screen, and Scott has been doing that by
+// hand: load, run, photograph or type, press reset, move the card. If
+// SD:SCPU/autobench.prg exists and SD:SCPU/autobench.txt does not, the firmware
+// does it itself: once BASIC is up it copies the PRG into guest memory, types
+// RUN, and each time the program leaves a finished page on an enabled display
+// it records the 40x25 screen as text and presses a key. After the last page
+// (or a timeout) it saves the usual runtime capture plus autobench.txt and
+// reboots; the text file's presence makes the next boot an ordinary one.
+// Delete autobench.txt on the PC to arm it again.
+#define SCPU_AUTOBENCH_TXT  "SD:SCPU/autobench.txt"
+// Up to two programs, run one after the other: autobench.prg leaves two pages
+// (a key between them), autobench2.prg leaves one. Both return to BASIC.
+#define SCPU_AUTOBENCH_SLOTS 2
+static const char *const s_AutoName[ SCPU_AUTOBENCH_SLOTS ] =
+	{ "SD:SCPU/autobench.prg", "SD:SCPU/autobench2.prg" };
+static const u32 s_AutoSlotPages[ SCPU_AUTOBENCH_SLOTS ] = { 2, 1 };
+static u8   s_AutoPRG[ SCPU_AUTOBENCH_SLOTS ][ 16384 ];
+static u32  s_AutoPRGLen[ SCPU_AUTOBENCH_SLOTS ] = { 0, 0 };
+static bool s_AutoArmed = false;
+static char s_AutoText[ 32768 ];
+static bool s_AutoDone = false;			// every run finished: show it on the border
+static int  s_AutoVariant = -1;			// value from autobench.var, -1 = none
+static u32  s_AutoTextLen = 0;
+static u32  s_AutoFrame = 0, s_AutoPhase = 0, s_AutoPages = 0, s_AutoSlot = 0;
+static u32  s_AutoStable = 0, s_AutoHash = 0, s_AutoMark = 0;
+static bool s_AutoSawBusy = false;
+
+static void scpuAutoBenchLoad( CLogger *logger )
+{
+	// K570: SD:SCPU/autobench.var, if present, is a list of integers. Each
+	// boot runs the benchmarks once with the next value applied and appends to
+	// autobench.txt, until every value has a run; then boots are ordinary.
+	// Without the file there is a single run, as before.
+	static char var[ 256 ];
+	u32 size = 0, varSize = 0;
+	int vals[ 8 ]; u32 nVals = 0;		// 8 runs of three screens fit the report buffer (CODEX K570 review)
+	if ( readFile( logger, SCPU_DRIVE, "SD:SCPU/autobench.var", (u8 *)var, &varSize,
+	               sizeof var - 1 ) )
+	{
+		var[ varSize ] = 0;
+		for ( const char *q = var; *q && nVals < 8; )
+		{
+			if ( *q < '0' || *q > '9' ) { q++; continue; }
+			int v = 0;
+			while ( *q >= '0' && *q <= '9' ) v = v * 10 + ( *q++ - '0' );
+			vals[ nVals++ ] = v;
+		}
+	}
+	u32 runs = 0, attempts = 0;
+	if ( readFile( logger, SCPU_DRIVE, SCPU_AUTOBENCH_TXT, (u8 *)s_AutoText, &size,
+	               sizeof s_AutoText - 4096 ) && size )
+	{
+		for ( u32 i = 0; i + 7 <= size; i++ )
+			if ( s_AutoText[ i ] == '=' && s_AutoText[ i + 1 ] == '=' && s_AutoText[ i + 2 ] == '='
+			  && s_AutoText[ i + 3 ] == ' ' )
+			{
+				// K573 (CODEX K572 review): only a run whose "=== END" line
+				// reached the card counts. A header alone is an ATTEMPT -- a
+				// short write or a run that never finished -- and is retried,
+				// three times at most, never certified by the green border.
+				if ( s_AutoText[ i + 4 ] == 'R' && s_AutoText[ i + 5 ] == 'U' && s_AutoText[ i + 6 ] == 'N' ) attempts++;
+				if ( s_AutoText[ i + 4 ] == 'E' && s_AutoText[ i + 5 ] == 'N' && s_AutoText[ i + 6 ] == 'D' ) runs++;
+			}
+		if ( runs >= ( nVals ? nVals : 1u ) )
+		{
+			s_AutoDone = true;
+			return;					// already done: ordinary boot
+		}
+		if ( attempts >= runs + 3 )
+			return;					// keeps failing: ordinary boot, no green
+	}
+	else size = 0;
+	s_AutoTextLen = size;
+	// The programs first: a leftover autobench.var with no program must leave
+	// an ordinary boot on the shipped settings (CODEX K570 review, defect 1).
+	for ( u32 i = 0; i < SCPU_AUTOBENCH_SLOTS; i++ )
+	{
+		u32 prgSize = 0;
+		if ( readFile( logger, SCPU_DRIVE, s_AutoName[ i ], s_AutoPRG[ i ], &prgSize,
+		               sizeof s_AutoPRG[ i ] ) && prgSize >= 3 )
+			s_AutoPRGLen[ i ] = prgSize;
+	}
+	s_AutoArmed = s_AutoPRGLen[ 0 ] != 0;
+	if ( !s_AutoArmed ) return;
+	if ( nVals )
+	{
+		// The value is recorded in the report header. It drives nothing in
+		// this build: wire it to the setting under test when there is one.
+		s_AutoVariant = vals[ runs ];
+	}
+	{
+		const char *h = "=== RUN variant=";
+		while ( *h ) s_AutoText[ s_AutoTextLen++ ] = *h++;
+		u32 v = s_AutoVariant < 0 ? 0u : (u32)s_AutoVariant;
+		char d[ 12 ]; u32 nd = 0;
+		do { d[ nd++ ] = (char)( '0' + v % 10 ); v /= 10; } while ( v && nd < 11 );
+		while ( nd ) s_AutoText[ s_AutoTextLen++ ] = d[ --nd ];
+		s_AutoText[ s_AutoTextLen++ ] = '\r'; s_AutoText[ s_AutoTextLen++ ] = '\n';
+	}
+	logger->Write( "SCPU", LogNotice, "autobench armed: %u + %u bytes",
+	               (unsigned)s_AutoPRGLen[ 0 ], (unsigned)s_AutoPRGLen[ 1 ] );
+	return;
+}
+
+static void scpuAutoKeys( CSuperCPU *scpu, const char *keys )
+{
+	u32 n = 0;
+	for ( ; keys[ n ] && n < 10; n++ )
+		scpu->memory().dmaWrite8( (u16)( 0x0277 + n ), (u8)keys[ n ] );
+	scpu->memory().dmaWrite8( 0x00C6, (u8)n );
+}
+
+static void scpuAutoDumpScreen( CSuperCPU *scpu )
+{
+	for ( u32 row = 0; row < 25; row++ )
+	{
+		for ( u32 col = 0; col < 40; col++ )
+		{
+			const u8 c = (u8)( scpu->memory().m_RAM[ 0x0400 + row * 40 + col ] & 0x7F );
+			const char ch = c < 0x20 ? (char)( c + 0x40 ) : c < 0x40 ? (char)c : '.';
+			if ( s_AutoTextLen < sizeof s_AutoText - 4 ) s_AutoText[ s_AutoTextLen++ ] = ch;
+		}
+		if ( s_AutoTextLen < sizeof s_AutoText - 4 )
+		{ s_AutoText[ s_AutoTextLen++ ] = '\r'; s_AutoText[ s_AutoTextLen++ ] = '\n'; }
+	}
+	if ( s_AutoTextLen < sizeof s_AutoText - 4 )
+	{ s_AutoText[ s_AutoTextLen++ ] = '\r'; s_AutoText[ s_AutoTextLen++ ] = '\n'; }
+}
+
+static void scpuAutoStart( CSuperCPU *scpu )
+{
+	const u8 *prg = s_AutoPRG[ s_AutoSlot ];
+	const u32 len = s_AutoPRGLen[ s_AutoSlot ];
+	const u16 load = (u16)( prg[ 0 ] | ( prg[ 1 ] << 8 ) );
+	for ( u32 i = 2; i < len; i++ )
+		scpu->memory().dmaWrite8( (u16)( load + i - 2 ), prg[ i ] );
+	const u16 end = (u16)( load + len - 2 );
+	for ( u16 zp = 0x2D; zp <= 0x31; zp += 2 )
+	{
+		scpu->memory().dmaWrite8( zp, (u8)end );
+		scpu->memory().dmaWrite8( (u16)( zp + 1 ), (u8)( end >> 8 ) );
+	}
+	scpuAutoKeys( scpu, "RUN\r" );
+	s_AutoPhase = 1;
+	s_AutoPages = 0;
+	s_AutoMark = s_AutoFrame;
+	s_AutoSawBusy = false;
+	s_AutoStable = 0;
+}
+
+// Called once a frame. Returns true when the run is complete and the caller
+// should save and reboot. While a measurement runs this costs one shadow
+// register test, or a 1000-byte hash of Pi memory: it never touches the bus.
+static bool scpuAutoBenchFrame( CSuperCPU *scpu )
+{
+	if ( s_AutoDone )
+	{
+		// Every run is on the card: green border, so nobody has to count resets.
+		if ( ++s_AutoFrame == 300 ) scpu->memory().dmaWrite8( 0xD020, 5 );
+		return false;
+	}
+	if ( !s_AutoArmed || s_AutoPhase == 3 ) return false;
+	s_AutoFrame++;
+	if ( s_AutoPhase == 0 )
+	{
+		if ( s_AutoFrame < 480 ) return false;		// eight seconds: BASIC is up
+		scpuAutoStart( scpu );
+		return false;
+	}
+	if ( s_AutoPhase == 2 )						// pause at READY. between programs
+	{
+		if ( s_AutoFrame - s_AutoMark >= 120 ) scpuAutoStart( scpu );
+		return false;
+	}
+	// Busy = display blanked (scpubench2 measuring) or bitmap mode (scpuanim's
+	// last test). A page is finished when the text screen is back and still.
+	const u8 d011 = scpu->memory().m_VICRegShadow[ 0x11 ];
+	const bool busy = !( d011 & 0x10 ) || ( d011 & 0x20 );
+	const bool timeout = s_AutoFrame - s_AutoMark > 60u * 120u;
+	if ( busy ) { s_AutoSawBusy = true; s_AutoStable = 0; }
+	else
+	{
+		u32 hash = 2166136261u;
+		const u8 *scr = &scpu->memory().m_RAM[ 0x0400 ];
+		for ( u32 i = 0; i < 1000; i++ ) hash = ( hash ^ ( scr[ i ] & 0x7F ) ) * 16777619u;	// & 0x7F: the BASIC cursor blinks bit 7
+		if ( hash == s_AutoHash ) s_AutoStable++; else { s_AutoStable = 0; s_AutoHash = hash; }
+	}
+	if ( ( !busy && s_AutoSawBusy && s_AutoStable >= 90 ) || timeout )
+	{
+		scpuAutoDumpScreen( scpu );
+		s_AutoPages++;
+		s_AutoMark = s_AutoFrame;
+		s_AutoSawBusy = false;
+		s_AutoStable = 0;
+		if ( !timeout && s_AutoPages < s_AutoSlotPages[ s_AutoSlot ] )
+		{
+			scpuAutoKeys( scpu, " " );
+			return false;
+		}
+		s_AutoSlot++;
+		if ( s_AutoSlot >= SCPU_AUTOBENCH_SLOTS || !s_AutoPRGLen[ s_AutoSlot ] )
+		{
+			s_AutoPhase = 3;
+			return true;
+		}
+		s_AutoPhase = 2;
+	}
+	return false;
+}
+
 static bool scpuCheckButton( void *ctx )
 {
 	CSuperCPU *scpu = (CSuperCPU *)ctx;
+	if ( scpu && scpuAutoBenchFrame( scpu ) )
+	{
+		scpuSnapshotResetDiagnostic( scpu );
+		const SCPURuntimeResult runtime = s_ResetDiagnostic.runtime;
+		CScopedLoggingIRQs saveIRQs;
+		scpuSaveRuntimeBusDiag( runtime );
+		{ const char *e = "=== END\r\n"; while ( *e ) s_AutoText[ s_AutoTextLen++ ] = *e++; }
+		writeFile( s_Logger, SCPU_DRIVE, SCPU_AUTOBENCH_TXT,
+		           (u8 *)s_AutoText, s_AutoTextLen );
+		s_RebootRequested = true;
+		return true;
+	}
 	scpuUpdateVideoSelection( scpu );
 	const bool hardwareResetPressed = radBusHardwareResetPressed();
 
@@ -2345,9 +2569,22 @@ static void scpuAppendPacerDiag( char *dst, u32 capacity, u32 &length )
 	scpuLineDecimal( dst, capacity, length, radBusStampCost );
 	scpuLineText( dst, capacity, length, "\r\n" );
 	scpuAppendStageDiag( dst, capacity, length, "busstage all:",
-	                     radBusStages );
+	                     radBusStagesAll() );
 	scpuAppendStageDiag( dst, capacity, length, "busstage io:",
 	                     radBusStagesIO );
+	// K560: gap between physical accesses, 128 ARM a bin (see rad_bus.cpp).
+	for ( u32 cls = 0; cls < 3; cls++ )
+	{
+		scpuLineText( dst, capacity, length,
+		              cls == 0 ? "iogap rvic:" : cls == 1 ? "iogap rcia1:"
+		                                                  : "iogap wvic:" );
+		for ( u32 bin = 0; bin < 34; bin++ )
+		{
+			scpuLineChar( dst, capacity, length, ' ' );
+			scpuLineDecimal( dst, capacity, length, radIOGapHist[ cls ][ bin ] );
+		}
+		scpuLineText( dst, capacity, length, "\r\n" );
+	}
 	scpuLineText( dst, capacity, length, "pacer: wait-host=" );
 	scpuLineDecimal64( dst, capacity, length,
 	                   superCPU.memory().m_PacerWaitHostCycles );
@@ -3836,6 +4073,7 @@ void scpuBootRun( CLogger *logger )
 
 	const bool chargenLoaded =
 		loadROMFile( logger, SCPU_ROM_DIR "chargen.rom", romBuffer, C64_CHARROM_SIZE );
+		scpuAutoBenchLoad( logger );		// K567
 	if ( chargenLoaded )
 		superCPU.setCharROM( romBuffer );
 
@@ -4025,8 +4263,12 @@ void scpuBootRun( CLogger *logger )
 	superCPU.setMirrorPollCap( (u32)cfgMirrorPollCap );	// K544
 	superCPU.setMirrorPace( (u32)cfgMirrorPace );		// K553
 	superCPU.setTurboCredit( (u32)cfgTurboCredit );		// K553
-	logger->Write( "SCPU", LogNotice, "pacing: mirror-pace=%d turbo-credit=%d",
-	               cfgMirrorPace, cfgTurboCredit );
+	superCPU.setColourPost( cfgColourPost != 0 );		// K558
+	superCPU.memory().m_TurboVICSettle = ( cfgTurboVICSettle != 0 );	// K559
+	logger->Write( "SCPU", LogNotice,
+	               "pacing: mirror-pace=%d turbo-credit=%d colour-post=%d turbo-vic-settle=%d",
+	               cfgMirrorPace, cfgTurboCredit, cfgColourPost,
+	               cfgTurboVICSettle );
 	logger->Write( "SCPU", LogNotice,
 	               "mirror in-picture: chunk=%d irq-yield=%s active-ahead=%s",
 	               cfgMirrorDisplayChunk,

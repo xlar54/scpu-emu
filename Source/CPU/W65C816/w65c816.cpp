@@ -1802,6 +1802,18 @@ u64 CW65C816::run( u64 nCycles )
 			stepBatch( 1 );
 		}
 
+		// K570/K571 measured two more ideas inside one binary (autobench):
+		// a 16- or 32-instruction batch took I/O from 2.39 to 2.23 / 2.19 C64
+		// cycles an access but made plain code and PLASMA slower and interrupt
+		// sampling coarser; shrinking the batch toward the end of the budget
+		// instead of single-stepping the last 80 cycles passed the host Mario
+		// and Metal Dust runs and then failed to boot on the card. Neither is
+		// here. The batch is 8 and the tail is one instruction at a time.
+		// K562 tried requesting this sample half-way through the batch so it
+		// and the tick fell in different gaps between bus accesses. Measured on
+		// the card it was WORSE (R DC01 2.39 -> 2.55, R D012 2.39 -> 2.76): each
+		// half alone is enough to push a gap past the cycle, so two gaps in
+		// eight missed instead of one. Removed in K563; do not retry it.
 		settleBusThrough( m_Cycles );
 		m_Pending |= W65_PEND_SAMPLE;
 		if ( m_Stopped )

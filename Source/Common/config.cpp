@@ -142,6 +142,8 @@ int cfgCIA2PollFine = 1;
 int cfgMirrorPollCap = 20;
 int cfgMirrorPace = 32;
 int cfgTurboCredit = 4;
+int cfgColourPost = 1;
+int cfgTurboVICSettle = 0;
 
 char cfg[ 65536 ];
 
@@ -203,6 +205,8 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	cfgMirrorPollCap = 20;
 	cfgMirrorPace = 32;
 	cfgTurboCredit = 4;
+	cfgColourPost = 1;
+	cfgTurboVICSettle = 0;
 
 	// Leave a byte spare so cfg is always NUL-terminated for the line scanner.
 	if ( !readFile( logger, DRIVE, FILENAME, (u8*)cfg, &cfgBytes, sizeof( cfg ) - 1 ) )
@@ -254,6 +258,7 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 	bool cia2PollSeen = false;
 	bool pollCapSeen = false;
 	bool mirrorPaceSeen = false, turboCreditSeen = false;
+	bool colourPostSeen = false, turboVICSettleSeen = false;
 
 	while ( *cfgPos != 0 )
 	{
@@ -320,6 +325,8 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 						if ( i == 68 ) pollCapSeen = true;
 						if ( i == 69 ) mirrorPaceSeen = true;
 						if ( i == 70 ) turboCreditSeen = true;
+						if ( i == 71 ) colourPostSeen = true;
+						if ( i == 72 ) turboVICSettleSeen = true;
 						while ( *ptr == '\t' || *ptr == ' ' ) ptr++;
 					#ifdef DEBUG_OUT
 						logger->Write( "RaspiMenu", LogNotice, "  %s >%d< (%s)", timingNames[ i ], timingValues[ i ], ptr );
@@ -576,6 +583,10 @@ int readConfig( CLogger *logger, const char *DRIVE, const char *FILENAME )
 		cfgMirrorPace = timingValues[ 69 ] < 0 ? 0 : ( timingValues[ 69 ] > 1024 ? 1024 : timingValues[ 69 ] );
 	if ( turboCreditSeen )
 		cfgTurboCredit = timingValues[ 70 ] < 0 ? 0 : ( timingValues[ 70 ] > 64 ? 64 : timingValues[ 70 ] );
+	if ( colourPostSeen )
+		cfgColourPost = ( timingValues[ 71 ] == 0 ) ? 0 : 1;
+	if ( turboVICSettleSeen )
+		cfgTurboVICSettle = ( timingValues[ 72 ] == 1 ) ? 1 : 0;
 
 	return 1;
 }

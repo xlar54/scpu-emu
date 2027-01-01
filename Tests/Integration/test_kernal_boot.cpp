@@ -3556,3 +3556,207 @@ TEST( mirror_pace_stall_reaches_the_c64_clock_and_does_not_survive_reset )
 	CHECK( mem.m_MirrorPaceBalance == 0 );
 }
 
+// --- K558: COLOUR_POST ------------------------------------------------------
+// scpubench2 on a real SuperCPU: back-to-back STA $D800 takes 1.00 C64 cycle,
+// same value or changed. K557 did a synchronous bus write for each (2.39/2.52).
+struct K558ColourBus : StallHostBus
+{
+	u8  chip[ 1024 ];
+	u32 colourWrites = 0;
+	K558ColourBus() { for ( u32 i = 0; i < 1024; i++ ) chip[ i ] = 0xEE; }
+	void write( u16 addr, u8 value ) override
+	{
+		if ( addr >= 0xD800 && addr <= 0xDBFF )
+		{
+			chip[ addr - 0xD800 ] = value;
+			colourWrites++;
+		}
+		now += 2 * (u64)PER_C64;	// a bus write is never under one cycle
+	}
+};
+struct K558ColourIO : IIOInterceptor
+{
+	bool ioRead( u16, u8 & ) override { return false; }
+	bool ioWrite( u16, u8 ) override { return false; }
+	bool ioAccessUsesWriteBuffer( u16 addr, bool write ) const override
+	{ return write && addr >= 0xD800 && addr <= 0xDBFF; }
+};
+struct K558Rig
+{
+	K558ColourBus bus;
+	CC64Memory mem;
+	K553PaceSink sink;
+	K558ColourIO io;
+	K558Rig( bool post, u32 pace, bool turbo )
+	{
+		mem.attachBus( &bus );
+		mem.setMirrorSink( &sink );
+		mem.setIOInterceptor( &io );
+		mem.setPacing( bus.rate, turbo ? SCPU_TURBO_HZ : SCPU_NORMAL_HZ );
+		mem.m_MirrorPaceCap = pace;
+		mem.m_ColourPostEnable = post;
+		for ( u32 i = 0; i < 8; i++ ) mem.tickFast( 20 );
+	}
+};
+
+TEST( colour_post_charges_one_c64_cycle_a_write_and_keeps_the_bus_idle )
+{
+	for ( u32 same = 0; same < 2; same++ )
+	{
+		K558Rig r( true, 32, true );
+		const u64 before = r.bus.now;
+		for ( u32 i = 0; i < 2000; i++ )
+		{
+			r.mem.write8( (u16)( 0xD800 + ( i % 1000 ) ), same ? 5 : (u8)( i / 1000 + i ) );
+			r.mem.tickFast( 9 );
+		}
+		const u32 per = (u32)( ( r.bus.now - before ) * 100
+		                       / ( 2000ull * StallHostBus::PER_C64 ) );
+		CHECK( per >= 95 && per <= 103 );
+		CHECK_EQ( r.bus.colourWrites, 0u );
+		CHECK_EQ( r.mem.m_ColourPosted, 2000u );
+	}
+	// Off, or without MIRROR_PACE to charge the slot, every write is a bus write.
+	for ( u32 what = 0; what < 2; what++ )
+	{
+		K558Rig r( what == 0 ? false : true, what == 0 ? 32 : 0, true );
+		for ( u32 i = 0; i < 100; i++ )
+		{
+			r.mem.write8( (u16)( 0xD800 + i ), (u8)i );
+			r.mem.tickFast( 9 );
+		}
+		CHECK_EQ( r.bus.colourWrites, 100u );
+		CHECK( !r.mem.postedColourPending() );
+	}
+}
+
+TEST( colour_post_delivers_the_newest_nibble_of_every_changed_cell_once )
+{
+	K558Rig r( true, 32, true );
+	for ( u32 pass = 0; pass < 3; pass++ )
+		for ( u32 i = 0; i < 1000; i++ )
+		{
+			r.mem.write8( (u16)( 0xD800 + i ), (u8)( 0xF0 | ( ( i + pass ) & 15 ) ) );
+			r.mem.tickFast( 9 );
+		}
+	CHECK_EQ( r.mem.m_ColourDirtyCount, 1000u );
+	const u64 flushed = r.sink.m_BytesFlushed;
+	// A budget is honoured exactly, and successive calls walk on.
+	CHECK_EQ( r.mem.drainPostedColour( 64 ), 64u );
+	CHECK_EQ( r.bus.colourWrites, 64u );
+	u32 guard = 0;
+	while ( r.mem.postedColourPending() && guard++ < 100 ) r.mem.drainPostedColour( 64 );
+	CHECK_EQ( r.bus.colourWrites, 1000u );
+	CHECK_EQ( r.sink.m_BytesFlushed - flushed, 1000u );
+	bool all = true;
+	for ( u32 i = 0; i < 1000; i++ )
+		if ( r.bus.chip[ i ] != ( ( i + 2 ) & 15 ) ) all = false;
+	CHECK( all );
+	for ( u32 i = 1000; i < 1024; i++ ) CHECK_EQ( r.bus.chip[ i ], 0xEEu );
+
+	// The chip already holds it: nothing is owed, though the slot is charged.
+	r.mem.write8( 0xD805, (u8)( ( 5 + 2 ) & 15 ) );
+	CHECK( !r.mem.postedColourPending() );
+	// Changed and changed back before a delivery: nothing is owed either.
+	r.mem.write8( 0xD805, 0x0C );
+	CHECK( r.mem.postedColourPending() );
+	r.mem.write8( 0xD805, (u8)( ( 5 + 2 ) & 15 ) );
+	CHECK( !r.mem.postedColourPending() );
+	CHECK_EQ( r.mem.drainPostedColour( 64 ), 0u );
+	CHECK_EQ( r.bus.colourWrites, 1000u );
+}
+
+TEST( colour_post_stays_synchronous_at_1mhz_and_supersedes_what_was_owed )
+{
+	K558Rig r( true, 32, true );
+	r.mem.write8( 0xD810, 0x03 );
+	r.mem.write8( 0xD811, 0x04 );
+	r.mem.tickFast( 9 );
+	CHECK_EQ( r.mem.m_ColourDirtyCount, 2u );
+	r.mem.setPacing( r.bus.rate, SCPU_NORMAL_HZ );
+	r.mem.write8( 0xD810, 0x09 );
+	CHECK_EQ( r.bus.colourWrites, 1u );
+	CHECK_EQ( r.bus.chip[ 0x10 ], 0x09u );
+	CHECK_EQ( r.mem.m_ColourDirtyCount, 1u );
+	// The older posted value must never overwrite the synchronous one.
+	while ( r.mem.postedColourPending() ) r.mem.drainPostedColour( 64 );
+	CHECK_EQ( r.bus.chip[ 0x10 ], 0x09u );
+	CHECK_EQ( r.bus.chip[ 0x11 ], 0x04u );
+	CHECK_EQ( r.bus.colourWrites, 2u );
+	// Back in turbo the chip's value is known: the same nibble owes nothing.
+	r.mem.setPacing( r.bus.rate, SCPU_TURBO_HZ );
+	r.mem.write8( 0xD810, 0x09 );
+	CHECK( !r.mem.postedColourPending() );
+}
+
+TEST( colour_post_reset_forgets_what_is_owed_and_what_the_chip_holds )
+{
+	K558Rig r( true, 32, true );
+	r.mem.write8( 0xD820, 0x07 );
+	r.mem.drainPostedColour( 8 );
+	r.mem.write8( 0xD821, 0x01 );
+	CHECK( r.mem.postedColourPending() );
+	r.mem.reset();
+	CHECK( !r.mem.postedColourPending() );
+	const u32 before = r.bus.colourWrites;
+	r.mem.setPacing( r.bus.rate, SCPU_TURBO_HZ );
+	r.mem.m_MirrorPaceCap = 32;
+	r.mem.m_ColourPostEnable = true;
+	// Same nibble as before the reset, but the chip is no longer trusted.
+	r.mem.write8( 0xD820, 0x07 );
+	if ( r.bus.colourWrites == before )
+	{
+		CHECK( r.mem.postedColourPending() );
+		r.mem.drainPostedColour( 8 );
+	}
+	CHECK_EQ( r.bus.colourWrites, before + 1 );
+}
+
+
+// --- K559: TURBO_VIC_SETTLE --------------------------------------------------
+// The precise pre-access settle places a VIC access at 1MHz. In turbo it only
+// cost time: R D012 / W D020 took 3.00 C64 cycles against a real card's 2.00.
+TEST( precise_vic_settle_applies_at_1mhz_only_unless_the_key_restores_it )
+{
+	StallHostBus bus;
+	CC64Memory mem;
+	mem.attachBus( &bus );
+	mem.setPacing( bus.rate, SCPU_TURBO_HZ );
+	CHECK_EQ( mem.preciseVICCycleAccess( 0xD012, false ), 0u );
+	CHECK_EQ( mem.preciseVICCycleAccess( 0xD020, true ), 0u );
+	mem.m_TurboVICSettle = true;
+	CHECK_EQ( mem.preciseVICCycleAccess( 0xD012, false ), 1u );
+	CHECK( mem.preciseVICCycleAccess( 0xD020, true ) != 0u );
+	mem.m_TurboVICSettle = false;
+	// Explicit 1MHz: placed exactly as before.
+	mem.setPacing( bus.rate, SCPU_NORMAL_HZ );
+	CHECK_EQ( mem.preciseVICCycleAccess( 0xD012, false ), 1u );
+	CHECK( mem.preciseVICCycleAccess( 0xD011, true ) != 0u );
+	// Never for anything but $D000-$D03F.
+	CHECK_EQ( mem.preciseVICCycleAccess( 0xDC01, false ), 0u );
+}
+
+// K560, from CODEX's review of K558: at the MIRROR_POLL_CAP budget of 20, a
+// program rewriting the first 20 cells before every drain kept every later
+// cell waiting for ever (the cursor stayed on the word and restarted at bit 0).
+TEST( colour_post_drain_is_fair_inside_a_word_under_a_continued_rewrite )
+{
+	K558Rig r( true, 32, true );
+	for ( u32 i = 0; i < 128; i++ ) r.mem.write8( (u16)( 0xD800 + i ), 0x01 );
+	for ( u32 round = 0; round < 8; round++ )
+	{
+		for ( u32 i = 0; i < 20; i++ )
+			r.mem.write8( (u16)( 0xD800 + i ), (u8)( 2 + ( round & 7 ) ) );
+		CHECK_EQ( r.mem.drainPostedColour( 20 ), 20u );
+	}
+	bool later = true;
+	for ( u32 i = 20; i < 128; i++ ) if ( r.bus.chip[ i ] != 0x01 ) later = false;
+	CHECK( later );
+	// And the wrap reaches the cells below the cursor.
+	u32 guard = 0;
+	while ( r.mem.postedColourPending() && guard++ < 100 ) r.mem.drainPostedColour( 20 );
+	CHECK( !r.mem.postedColourPending() );
+	bool first = true;
+	for ( u32 i = 0; i < 20; i++ ) if ( r.bus.chip[ i ] != 9 ) first = false;
+	CHECK( first );
+}

@@ -1250,8 +1250,14 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 	                                 u32 &yieldRun, u64 &yields,
 	                                 u64 *yieldDetail,
 	                                 bool activeAhead,
-	                                 const CC64Memory &mem )
+	                                 const CC64Memory &mem,
+	                                 u32 &stopLeft )
 {
+	// K564 (CODEX review of K563): stopLeft is the allowance of this whole
+	// guest stop, shared with the colour drain and the clean sweep. The screen
+	// and transfer budgets were each capped at MIRROR_POLL_CAP separately, so
+	// one stop could still deliver twice the cap in two bursts. 0xFFFFFFFF =
+	// no cap active, and then none of the three tests below can fire.
 	const u32 perLine  = c64CyclesPerLine( sig.video );
 	const u32 lines    = c64RasterLines( sig.video );
 	const u32 maxChunk = 64;
@@ -1265,7 +1271,8 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 	     && buffer.pending() > SCPU_MIRROR_DEEP_QUEUE_BYTES )
 		transferLeft = deepTransferBudget;
 
-	while ( !buffer.empty() && ( transferLeft != 0 || screenLeft != 0 ) )
+	while ( !buffer.empty() && ( transferLeft != 0 || screenLeft != 0 )
+	        && stopLeft != 0 )
 	{
 		// K520: BEFORE THE RASTER QUERY, which is itself three physical reads
 		// (5 to 7 C64 cycles with the guest stopped). In turbo with a raster
@@ -1462,6 +1469,7 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 			break;
 		}
 
+		if ( budgetBytes > stopLeft ) budgetBytes = stopLeft;		// K564
 		const u32 chunkCap = inDisplay ? displayChunk : maxChunk;
 		const u32 chunk0 = budgetBytes < chunkCap ? budgetBytes : chunkCap;
 		if ( chunk0 == 0 )
@@ -1632,6 +1640,8 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 			break;
 
 		const u32 sent = before - after;
+		if ( stopLeft != 0xFFFFFFFFu )								// K564
+			stopLeft = stopLeft > sent ? stopLeft - sent : 0;
 		if ( backBurst )
 			const_cast<CC64Memory &>( mem ).m_BackPriorityBytes += sent;
 		if ( displayPriority )
@@ -1645,6 +1655,138 @@ static void flushMirrorsRasterAware( CWriteBuffer &buffer, IC64Bus &bus,
 		if ( forcedBurst )
 			break;
 	}
+}
+
+// K561 (CODEX review of K560): the interrupt guard of flushMirrorsRasterAware,
+// for the posted-colour drain. K560 applied only the helper's two pre-query
+// turbo tests, which left a colour-only drain (empty write buffer) blind to a
+// takeable interrupt from any source other than a turbo raster chain and to an
+// imminent raster compare. This is that helper's whole decision -- the raster
+// class, the pre-query tests, the asserted-line rule, the cycle-clocked and
+// line-granular imminent-compare sizing, the bounded yield and the one forced
+// short burst -- copied rule for rule so the helper itself stays untouched.
+// Returns the cells this installment may write; 0 ends the opportunity.
+// `last` is set when the installment is the forced burst (then out).
+static u32 colourDrainAllowance( CC64Memory &mem, IC64Bus &bus,
+                                 const C64Signals &sig, const u8 *vicShadow,
+                                 u32 want, u32 displayChunk, bool yieldToIRQ,
+                                 bool irqTakeable, u32 &yieldRun, u64 &yields,
+                                 u64 *yieldDetail, bool &last )
+{
+	last = false;
+	const u32 perLine = c64CyclesPerLine( sig.video );
+	const u32 lines   = c64RasterLines( sig.video );
+	if ( yieldToIRQ && mem.turboRasterChain() )
+	{
+		if ( mem.turboHandlerWindow( bus.hostCycles() ) )
+		{
+			yields++;
+			if ( yieldDetail ) yieldDetail[ 1 ]++;
+			return 0;
+		}
+		if ( irqTakeable && yieldRun < SCPU_MIRROR_IRQ_YIELD_LIMIT
+		     && bus.irqAsserted() )
+		{
+			yieldRun++;
+			yields++;
+			if ( yieldDetail ) yieldDetail[ 0 ]++;
+			return 0;
+		}
+	}
+	const u16 line = bus.rasterLine();
+	u32 cap;
+	if ( c64RasterIsSafeForBulkTransfer( sig.video, line ) )
+		cap = 64;
+	else if ( line < lines && !c64LineInSpriteFetchSpan( vicShadow, line ) )
+		cap = displayChunk;
+	else
+		return 0;		// torn raster or a sprite fetch span: never a transfer
+	const u32 chunk0 = want < cap ? want : cap;
+	if ( chunk0 == 0 ) return 0;
+	u32 chunk = chunk0;
+	if ( !yieldToIRQ ) return chunk;
+
+	const bool asserted = irqTakeable && bus.irqAsserted();
+	bool yieldNow = asserted;
+	bool clockedYield = false;
+	if ( !yieldNow && ( vicShadow[ 0x1A ] & 0x01 ) && line < lines )
+	{
+		const u32 compare = (u32)vicShadow[ 0x12 ]
+		                  | ( ( vicShadow[ 0x11 ] & 0x80 ) ? 0x100u : 0u );
+		if ( compare < lines )
+		{
+			const u32 toIRQ = ( compare + lines - line ) % lines;
+			u32 sinceEdge = 0, edgeLine = 0;
+			bool clocked = false;
+			if ( mem.irqEdgeClock( bus.hostCycles(), sinceEdge, edgeLine )
+			     && edgeLine < lines )
+			{
+				const u32 linesSince = sinceEdge / perLine;
+				if ( ( edgeLine + linesSince ) % lines == (u32)line )
+				{
+					clocked = true;
+					const u32 cycleInLine = sinceEdge - linesSince * perLine + 1;
+					u32 toEdge = 0;
+					if ( toIRQ != 0 && toIRQ * perLine > cycleInLine )
+						toEdge = toIRQ * perLine - cycleInLine;
+					const bool badline = ( vicShadow[ 0x11 ] & 0x10 )
+					                  && line >= 0x30 && line <= 0xF7
+					                  && ( ( line & 7 ) == ( vicShadow[ 0x11 ] & 7 ) );
+					if ( badline && cycleInLine < 55 )
+						toEdge = 0;
+					const u32 margin = 12;
+					const u32 room = toEdge > margin
+					               ? ( ( toEdge - margin ) * 2 ) / 3 : 0;
+					if ( room < 4 )
+					{
+						yieldNow = true;
+						clockedYield = true;
+					}
+					else if ( chunk > room )
+					{
+						chunk = room;
+						if ( yieldDetail ) yieldDetail[ 2 ]++;
+					}
+				}
+			}
+			if ( !clocked )
+			{
+				if ( toIRQ <= 1 )
+					yieldNow = true;
+				else
+				{
+					const u32 room = ( toIRQ - 1 ) * SCPU_MIRROR_BYTES_PER_LINE;
+					if ( chunk > room )
+					{
+						chunk = room;
+						if ( yieldDetail ) yieldDetail[ 2 ]++;
+					}
+				}
+			}
+		}
+	}
+	if ( yieldNow )
+	{
+		if ( clockedYield )
+		{
+			yields++;
+			if ( yieldDetail ) yieldDetail[ 1 ]++;
+			return 0;
+		}
+		if ( yieldRun < SCPU_MIRROR_IRQ_YIELD_LIMIT )
+		{
+			yieldRun++;
+			yields++;
+			if ( yieldDetail ) yieldDetail[ asserted ? 0 : 1 ]++;
+			return 0;
+		}
+		chunk = SCPU_MIRROR_BYTES_PER_LINE / 4;
+		if ( chunk > chunk0 ) chunk = chunk0;
+		last = true;
+	}
+	else
+		yieldRun = 0;
+	return chunk;
 }
 
 u64 CSuperCPU::runFrame()
@@ -1773,8 +1915,11 @@ u64 CSuperCPU::runFrame()
 
 		m_Memory.noteGuestResumed();
 		const u64 ran = m_CPU->run( budget );
+		const u64 irqYieldsBefore = m_IRQYields;	// K560, see the colour drain
+		u32 stopLeft = 0xFFFFFFFFu;				// K564, set once pollCap is known
 		m_Memory.noteGuestStopped();
 		notePoll();
+		if ( pollCap ) stopLeft = m_MirrorPollCap;
 		executed += ran;
 		ticksUsed += ran * ticksPerCycle;
 		// The first serial edge requests a run break, so this observes the
@@ -1834,7 +1979,47 @@ u64 CSuperCPU::runFrame()
 			                           ? SCPU_MIRROR_DEEP_BORDER_BYTES_PER_OPPORTUNITY
 			                           : transferPerOpportunity ),
 			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
-			                         m_MirrorActiveAhead, m_Memory );
+			                         m_MirrorActiveAhead, m_Memory, stopLeft );
+		}
+		// K558 COLOUR_POST: colour cells posted in turbo go out at the same
+		// opportunities and under the same gates as mirrored RAM. Not tied to
+		// the write buffer being non-empty: a colour-only effect owes nothing
+		// else.
+		// K560 (CODEX review of K558): and under the mirror's interrupt rule.
+		// The first form ran straight after flushMirrorsRasterAware had
+		// yielded to an asserted /IRQ and still wrote 64 cells before the
+		// guest ran another instruction. If the mirror yielded at this
+		// opportunity the colour drain does not start; otherwise every
+		// installment of at most 16 cells asks colourDrainAllowance (K561:
+		// the helper's whole guard, not just its turbo pre-tests), with its
+		// own bounded run so a held line cannot stop delivery for ever.
+		if ( !m_MirrorHalted && !m_Memory.iecBusActive() && !rasterCritical
+		     && m_Memory.postedColourPending()
+		     && m_IRQYields == irqYieldsBefore )
+		{
+			m_Memory.noteGuestStopCause( SCPU_GUEST_STOP_FLUSH );
+			// K564: ONE allowance query per installment of up to 64 cells.
+			// K561 asked every 16, and the query reads the raster line --
+			// three physical bus reads -- so PLASMA lost 3% (282 -> 274 FPS
+			// on the card). The allowance already ends the installment before
+			// an imminent compare. Drawn from the stop's shared allowance.
+			u32 left = capped( transferPerOpportunity );
+			if ( left > stopLeft ) left = stopLeft;
+			while ( left && m_Memory.postedColourPending() )
+			{
+				bool last = false;
+				const u32 n = colourDrainAllowance(
+					m_Memory, *m_Bus, sig, m_Memory.m_VICRegShadow,
+					left, m_MirrorDisplayChunk,
+					m_MirrorIRQYield, m_CPU->irqEnabled(),
+					m_ColourYieldRun, m_IRQYields, m_IRQYieldDetail, last );
+				if ( n == 0 ) break;
+				const u32 sent = m_Memory.drainPostedColour( n );
+				left -= n;
+				if ( stopLeft != 0xFFFFFFFFu )
+					stopLeft = stopLeft > sent ? stopLeft - sent : 0;
+				if ( last ) break;
+			}
 		}
 
 		// Physical-C64 display DRAM can acquire sparse stored single-bit errors
@@ -1963,6 +2148,8 @@ u64 CSuperCPU::runFrame()
 			rasterCritical = deferRasterWork();
 		}
 
+		// K564: the end-of-frame stop's shared allowance (see stopLeft).
+		u32 endLeft = pollCap ? m_MirrorPollCap : 0xFFFFFFFFu;
 		// Re-check the serial bus: the approach run may have started one.
 		if ( !m_MirrorHalted && !m_Memory.iecBusActive() && !rasterCritical )
 		{
@@ -1985,7 +2172,7 @@ u64 CSuperCPU::runFrame()
 			                           ? SCPU_MIRROR_DEEP_BORDER_BYTES_PER_OPPORTUNITY
 			                           : transferPerOpportunity ),
 			                         m_IRQYieldRun, m_IRQYields, m_IRQYieldDetail,
-			                         m_MirrorActiveAhead, m_Memory );
+			                         m_MirrorActiveAhead, m_Memory, endLeft );
 
 			// Spare border time goes to convergence: re-deliver a slice of
 			// clean shadow so real DRAM provably approaches shadow no matter
@@ -2012,8 +2199,29 @@ u64 CSuperCPU::runFrame()
 					                    : c64DisplayFirstLine( sig.video ) - line;
 					if ( linesLeft >= 12 )
 					{
-						m_Memory.noteGuestStopCause( SCPU_GUEST_STOP_SWEEP );
-						m_WriteBuffer.resyncSweep( capped( transferPerOpportunity ) );
+						// K564 (CODEX review of K563): the sweep ran straight
+						// after the ordinary mirror had sized its last burst
+						// to end before a raster compare, and spent another
+						// 64 bytes across it -- the traced cause of the rare
+						// Metal Dust split on line 244 in the host model
+						// (18 ordinary bytes 241->242, then 64 sweep bytes
+						// 242->243, compare 243). It now takes the same
+						// interrupt/compare allowance, from the stop's shared
+						// budget.
+						u32 want = capped( transferPerOpportunity );
+						if ( want > endLeft ) want = endLeft;
+						bool last = false;
+						const u32 n = want ? colourDrainAllowance(
+							m_Memory, *m_Bus, sig, m_Memory.m_VICRegShadow,
+							want, m_MirrorDisplayChunk,
+							m_MirrorIRQYield, m_CPU->irqEnabled(),
+							m_SweepYieldRun, m_IRQYields, m_IRQYieldDetail,
+							last ) : 0;
+						if ( n )
+						{
+							m_Memory.noteGuestStopCause( SCPU_GUEST_STOP_SWEEP );
+							m_WriteBuffer.resyncSweep( n );
+						}
 					}
 				}
 			}

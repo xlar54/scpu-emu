@@ -107,6 +107,7 @@ static CWriteBuffer *g_WB = 0;
 static CW65C816 *g_CPU = 0;
 static CC64Memory *g_Mem = 0;
 static unsigned g_D011Line[ 2 ][ 320 ];
+static unsigned g_D011Cyc[ 128 ];	// K562: cycle-in-line of text-mode $D011 writes
 static CSuperCPU *g_SCPU;
 class CGameBus;
 static CGameBus *g_Bus = 0;
@@ -361,7 +362,7 @@ public:
 		}
 		// Raster line at which the bus sees each $D011 value: a split that
 		// lands on the wrong line shows up as a spread here.
-		if ( addr == 0xD011 ) { g_D011Line[ ( v & 0x20 ) ? 0 : 1 ][ rasterLine() % 320 ]++; if ( getenv( "D011_ODD" ) && !( v & 0x20 ) && rasterLine() == (u16)atoi( getenv( "D011_ODD" ) ) ) printf( "D011 text write at line %u in frame %llu\n", rasterLine(), (unsigned long long)g_SCPU->m_FramesRun ); }
+		if ( addr == 0xD011 ) { g_D011Line[ ( v & 0x20 ) ? 0 : 1 ][ rasterLine() % 320 ]++; if ( !( v & 0x20 ) && g_SCPU ) g_D011Cyc[ ( ( g_SCPU->memory().emuNow() + stopCycles ) % c64CyclesPerLine( m_Signals.video ) ) & 127 ]++; if ( getenv( "D011_ODD" ) && !( v & 0x20 ) && rasterLine() == (u16)atoi( getenv( "D011_ODD" ) ) ) printf( "D011 text write at line %u in frame %llu\n", rasterLine(), (unsigned long long)g_SCPU->m_FramesRun ); }
 		if ( addr == 0xD018 && slipTrace && splitWrites >= 400 && splitWrites < 406 )
 			printf( "  D018 <- $%02X at line %u (pending %u, flipreq %u, back %u)\n", v, rasterLine(), g_WB ? g_WB->pending() : 0,
 			        g_Mem ? g_Mem->m_RAM[ 0x08 ] : 0, g_Mem ? g_Mem->m_RAM[ 0x0A ] : 0 );
@@ -522,6 +523,7 @@ int main( int argc, char **argv )
 	atexit( []{ printf( "poller until frame %llu of %llu; ", (unsigned long long)g_SCPU->m_PollHeavyUntil, (unsigned long long)g_SCPU->m_FramesRun ); printf( "\n" ); } );
 	atexit( []{ printf( "sprite pointers held for their shape: %llu (%llu shape bytes)\n", (unsigned long long)g_WB->m_PtrHeld, (unsigned long long)g_WB->m_PtrShapeBytes ); } );
 	atexit( []{ printf( "pollcap: bytes=%u capped-opportunities=%llu\n", g_SCPU->m_MirrorPollCap, (unsigned long long)g_SCPU->m_PollCapOpportunities ); } );
+	atexit( []{ printf( "$D011 text write cycle-in-line:" ); for ( int c = 0; c < 128; c++ ) if ( g_D011Cyc[ c ] ) printf( " %d:%u", c, g_D011Cyc[ c ] ); printf( "\n" ); } );
 	atexit( []{ for ( int k = 0; k < 2; k++ ) { printf( "$D011 %s written at bus raster line:", k ? "text" : "bitmap" ); for ( int l = 0; l < 320; l++ ) if ( g_D011Line[ k ][ l ] ) printf( " %d:%u", l, g_D011Line[ k ][ l ] ); printf( "\n" ); } } );
 	atexit( []{ printf( "cia2 counter resumes (K539 path): %llu, synth NMIs %llu\n", (unsigned long long)g_Mem->m_CIA2CountResumes, (unsigned long long)g_Mem->m_SynthNMIsDelivered ); } );
 	CC64Memory &mem = scpu.memory();

@@ -1073,6 +1073,13 @@ public:
 	{
 		if ( ( a & 0xFFC0 ) != 0xD000 ) return 0;
 		if ( m_HDMIActive && *m_HDMIActive ) return 0;
+		// K559: the settle exists to PLACE an access, and placement is a 1MHz
+		// notion -- the catch-up in write8 already requires
+		// effectiveCIAFactor() == 1. In turbo it placed nothing and cost the
+		// path a tick and a pacer settle before every VIC access, which pushed
+		// the software between two accesses past one C64 cycle: R D012 and
+		// W D020 measured 3.00 cycles where a real SuperCPU takes 2.00.
+		if ( !m_TurboVICSettle && effectiveCIAFactor() > 1 ) return 0;
 		if ( write )
 			// K504: lag 1 only inside the raster window, where the write's K243
 			// pass is paid inside its own resync (setWriteTurnaroundMinimal) and
@@ -1492,6 +1499,29 @@ public:
 	u64 m_MirrorPaceWaitCycles = 0;		// statistics: handed to the pacer
 	u64 m_MirrorPaceCoveredCycles = 0;	// statistics: covered by deliveries
 	u32 mirrorPaceCharge( u32 writes, u32 nCycles, u64 perC64 );
+	// --- K558: COLOUR_POST ---------------------------------------------------
+	// A real SuperCPU posts colour RAM writes through the same one-deep slot
+	// as mirrored RAM: scpubench2 measured 1.00 C64 cycle per back-to-back
+	// STA $D800, same value or changed, where the synchronous bus write here
+	// cost 2.39 / 2.52. In turbo the nibble is therefore only recorded, the
+	// slot is charged through MIRROR_PACE, and drainPostedColour() delivers
+	// the cells that differ from what the chip holds at the mirror drain's
+	// opportunities. At 1MHz, with the serial bus busy, or with MIRROR_PACE
+	// off, the write stays synchronous. Reads never touch the chip (bank-1
+	// shadow), so the guest cannot observe the delay.
+	// A cell value is stored as 0x10 | nibble, so zero means "unknown".
+	bool m_ColourPostEnable = false;	// config COLOUR_POST
+	bool m_TurboVICSettle = false;		// config TURBO_VIC_SETTLE (K559), 1 = K558
+	u8   m_ColourPend[ 1024 ] = {};
+	u8   m_ColourSent[ 1024 ] = {};
+	u64  m_ColourDirty[ 16 ] = {};
+	u32  m_ColourDirtyCount = 0;
+	u32  m_ColourDrainCursor = 0;
+	u64  m_ColourPosted = 0;			// statistics
+	u64  m_ColourDelivered = 0;
+	bool postedColourPending() const { return m_ColourDirtyCount != 0; }
+	u32  drainPostedColour( u32 budget );
+	void resetPostedColour();
 	// --- K553: TURBO_CREDIT ------------------------------------------------
 	// In turbo a late settle used to forgive ALL of its lag, so every batch of
 	// instructions that ran slower than 20MHz lost that time for good while

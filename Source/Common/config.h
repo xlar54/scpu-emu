@@ -29,7 +29,7 @@
 #define _config_h
 
 
-#define TIMING_NAMES 71
+#define TIMING_NAMES 73
 const char timingNames[][32] = {
 	"WAIT_FOR_SIGNALS", 
 	"WAIT_CYCLE_READ", 
@@ -288,6 +288,12 @@ const char timingNames[][32] = {
 	// K553: C64 cycles of turbo lag carried to the next pacer settle instead
 	// of being forgiven. Default 4; exact 0 = off.
 	"TURBO_CREDIT",
+	// K558: colour RAM writes made in turbo are posted (one slot, delivered
+	// with the mirror) instead of synchronous. Default 1; exact 0 = off.
+	"COLOUR_POST",
+	// K559: 1 keeps the precise pre-access settle for VIC registers in turbo
+	// (the K558 behaviour). Default 0: only 1MHz accesses are placed.
+	"TURBO_VIC_SETTLE",
 };
 
 // A missing comma between two entries concatenates the literals, silently
@@ -438,6 +444,8 @@ extern int cfgCIA2PollFine;		// K532, default 1
 extern int cfgMirrorPollCap;		// K544, default 20
 extern int cfgMirrorPace;			// K553, default 32
 extern int cfgTurboCredit;			// K553, default 4
+extern int cfgColourPost;			// K558, default 1
+extern int cfgTurboVICSettle;		// K559, default 0
 extern int cfgIECTimedAlign;		// K529, default 1
 extern int cfgIRQRingDetail;	// K520, default 0
 

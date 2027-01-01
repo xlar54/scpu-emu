@@ -369,6 +369,7 @@ public:
 	void setMirrorStretch( bool e ) { m_Memory.m_MirrorStretchEnable = e; }
 	void setMirrorPace( u32 c64Cycles ) { m_Memory.m_MirrorPaceCap = c64Cycles; }		// K553
 	void setTurboCredit( u32 c64Cycles ) { m_Memory.m_TurboCreditCycles = c64Cycles; }	// K553
+	void setColourPost( bool on ) { m_Memory.m_ColourPostEnable = on; }		// K558
 	// Consecutive mirror opportunities skipped because the guest was inside a
 	// cycle-counted raster window, and the lifetime total. The RUN is what
 	// bounds the deferral -- see the guard in runFrame -- and the TOTAL is
@@ -381,6 +382,7 @@ public:
 	// with the guest able to take it (run = consecutive, bounded; total =
 	// lifetime readout), and the in-picture burst size.
 	u32 m_IRQYieldRun = 0;
+	u32 m_ColourYieldRun = 0;		// K560
 	u64 m_IRQYields = 0;
 	// K511 breakdown: [0] /IRQ already asserted, [1] compare within a line,
 	// [2] bursts shrunk to end before an imminent compare.
@@ -572,6 +574,15 @@ private:
 	u32 displayShadowHash() const;
 	FrameHook m_FrameHook;
 	void     *m_FrameHookCtx;
+
+public:
+	// K567 (CODEX, binary evidence in CHT): this counter was added next to
+	// m_IRQYieldRun in K564 and moved every embedded component -- m_Memory,
+	// the core, the write buffer -- by 8 bytes. With no instruction changed on
+	// the path, W D020 went from 2.39 to 2.58 C64 cycles an access on the card
+	// (+12289 cycles, 3/16 of 65536 accesses). NEW MEMBERS GO HERE, AT THE
+	// TAIL, so the hot objects keep their alignment.
+	u32 m_SweepYieldRun = 0;		// K564
 };
 
 // Freeze the passive IEC ring outside the accelerator object before reset.

@@ -691,6 +691,7 @@ void CC64Memory::reset()
 	m_MirrorPaceSeenDelivered = m_Mirror ? m_Mirror->m_BytesFlushed : 0;
 	m_TurboCreditBlock = false;
 	m_TurboCreditSeenDelivered = m_MirrorPaceSeenDelivered;
+	resetPostedColour();				// K558
 	m_C64ClockBase = 0;
 	m_EmuAtRateChange = 0;
 	m_C64FactorInUse = effectiveCIAFactor();
@@ -2483,7 +2484,33 @@ void CC64Memory::write8( scpu_addr_t addr, u8 value )
 				m_C64 ? (u32)m_C64->hostCycles() : (u32)m_EmuCycles;
 			m_CIALog[ m_CIALogPos++ & 63 ] = (u32)a | ( (u32)value << 16 ) | ( 1u << 24 );
 		}
-		if ( m_IO && m_IO->ioAccessUsesWriteBuffer( a, true ) )
+		const bool postedIO = m_IO && m_IO->ioAccessUsesWriteBuffer( a, true );
+		if ( postedIO && ( a & 0xFC00u ) == 0xD800u )
+		{
+			// K558 COLOUR_POST, see the note on m_ColourPostEnable.
+			const u32 cell = a & 0x3FFu;
+			const u8 nib = (u8)( 0x10u | ( value & 0x0Fu ) );
+			const u64 bit = 1ULL << ( cell & 63u );
+			u64 &word = m_ColourDirty[ cell >> 6 ];
+			if ( m_ColourPostEnable && m_MirrorPaceCap && m_Mirror && m_C64
+			     && !m_MirrorStretchEnable && !m_PostedWriteTimingEnable
+			     && !m_IECActivityCycles && effectiveCIAFactor() > 1 )
+			{
+				m_ColourPend[ cell ] = nib;
+				const bool owed = nib != m_ColourSent[ cell ];
+				if ( owed && !( word & bit ) ) { word |= bit; m_ColourDirtyCount++; }
+				else if ( !owed && ( word & bit ) ) { word &= ~bit; m_ColourDirtyCount--; }
+				m_ColourPosted++;
+				noteTimingEvent( BUS_EVENT_MIRROR_PACE );
+				return;
+			}
+			// Synchronous: this write is the newest value and reaches the
+			// chip now, so anything still owed for the cell is superseded.
+			if ( word & bit ) { word &= ~bit; m_ColourDirtyCount--; }
+			m_ColourPend[ cell ] = nib;
+			m_ColourSent[ cell ] = m_C64 ? nib : 0;
+		}
+		if ( postedIO )
 			noteMirrorWrite();
 		else
 			noteBusAccess( a, true );
@@ -3042,6 +3069,61 @@ void CC64Memory::iecAlignAccess( u32 fifths )
 	} while ( (s64)( target - now ) > 0 && --guard );
 	m_IECAlignWaits++;
 	m_IECAlignWaitHost += now - from;
+}
+
+// K558 COLOUR_POST: deliver up to `budget` colour cells that differ from what
+// the chip holds. Each delivery is one bus write and is counted as a delivered
+// mirror byte, which is what pays for the posted slot in mirrorPaceCharge and
+// marks a TURBO_CREDIT boundary.
+// K560 (CODEX review of K558): the cursor is a CELL, not a word. The first
+// form kept it on a partly drained word and restarted from that word's lowest
+// bit, so a program rewriting the first 20 cells before every 20-cell drain
+// (the MIRROR_POLL_CAP budget) held every later cell back for ever. The scan
+// now resumes at the cell after the last one delivered and wraps once.
+u32 CC64Memory::drainPostedColour( u32 budget )
+{
+	if ( !m_C64 || !m_ColourDirtyCount || !budget ) return 0;
+	u32 sent = 0;
+	u32 cursor = m_ColourDrainCursor & 1023u;
+	u32 w = cursor >> 6;
+	// 17 visits: the starting word is seen twice, first from the cursor up
+	// and last for the cells below it.
+	for ( u32 n = 0; n < 17 && sent < budget; n++ )
+	{
+		u64 bits = m_ColourDirty[ w ];
+		if ( n == 0 )       bits &= ~0ULL << ( cursor & 63u );
+		else if ( n == 16 ) bits &= ~( ~0ULL << ( cursor & 63u ) );
+		while ( bits && sent < budget )
+		{
+			const u32 b = (u32)__builtin_ctzll( bits );
+			const u32 cell = ( w << 6 ) | b;
+			bits &= bits - 1;
+			m_ColourDirty[ w ] &= ~( 1ULL << b );
+			m_C64->write( (u16)( 0xD800u + cell ), (u8)( m_ColourPend[ cell ] & 0x0Fu ) );
+			m_ColourSent[ cell ] = m_ColourPend[ cell ];
+			m_ColourDrainCursor = ( cell + 1 ) & 1023u;
+			sent++;
+		}
+		w = ( w + 1 ) & 15u;
+	}
+	m_ColourDirtyCount -= sent;
+	m_ColourDelivered += sent;
+	if ( sent )
+	{
+		m_LastBusWasRead = false;
+		if ( m_Mirror ) m_Mirror->m_BytesFlushed += sent;
+	}
+	return sent;
+}
+
+// Nothing is owed and nothing is known about the chip: the next write to any
+// cell is delivered, whatever its value.
+void CC64Memory::resetPostedColour()
+{
+	for ( u32 i = 0; i < 1024; i++ ) m_ColourPend[ i ] = m_ColourSent[ i ] = 0;
+	for ( u32 i = 0; i < 16; i++ ) m_ColourDirty[ i ] = 0;
+	m_ColourDirtyCount = 0;
+	m_ColourDrainCursor = 0;
 }
 
 // K553 MIRROR_PACE. `writes` mirrored-RAM writes were made during the tick

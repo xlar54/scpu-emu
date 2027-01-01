@@ -157,7 +157,7 @@ int writeFile( CLogger *logger, const char *DRIVE, const char *FILENAME, u8 *dat
 	result = f_write( &file, data, size, &nBytesWritten );
 
 	if ( result != FR_OK )
-		logger->Write( "RAD", LogError, "Read error" );
+		logger->Write( "RAD", LogError, "Write error" );
 
 	if ( f_close( &file ) != FR_OK )
 		logger->Write( "RAD", LogPanic, "Cannot close file" );
@@ -165,7 +165,9 @@ int writeFile( CLogger *logger, const char *DRIVE, const char *FILENAME, u8 *dat
 	// unmount file system
 	if ( f_mount( 0, DRIVE, 0 ) != FR_OK )
 		logger->Write( "RAD", LogPanic, "Cannot unmount drive: %s", DRIVE );
-	
-	return 1;
+
+	// K573 (CODEX K572 review): a failed or SHORT write is a failure. A full
+	// card returns FR_OK with fewer bytes written.
+	return ( result == FR_OK && nBytesWritten == size ) ? 1 : 0;
 }
 

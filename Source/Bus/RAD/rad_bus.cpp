@@ -585,6 +585,32 @@ static bool sidReadAtFallingEdge = false;
 
 RADBusAccessStats radBusStages;
 RADBusAccessStats radBusStagesIO;
+static void radStageMerge( RADBusStageStats &out, const RADBusStageStats &a,
+                           const RADBusStageStats &b )
+{
+	out.count = a.count + b.count;
+	out.sum   = a.sum + b.sum;
+	out.min   = !a.count ? b.min : !b.count ? a.min : ( a.min < b.min ? a.min : b.min );
+	out.max   = a.max > b.max ? a.max : b.max;
+}
+// The whole-bus figure "busstage all:" has always printed: since K565 the two
+// sets are disjoint, so it is their sum.
+RADBusAccessStats radBusStagesAll()
+{
+	RADBusAccessStats out = radBusStages;
+	const RADBusAccessStats &io = radBusStagesIO;
+	radStageMerge( out.readResync,   radBusStages.readResync,   io.readResync );
+	radStageMerge( out.readVIC,      radBusStages.readVIC,      io.readVIC );
+	radStageMerge( out.readCPU,      radBusStages.readCPU,      io.readCPU );
+	radStageMerge( out.writeResync,  radBusStages.writeResync,  io.writeResync );
+	radStageMerge( out.writeP1Turn,  radBusStages.writeP1Turn,  io.writeP1Turn );
+	radStageMerge( out.writeP1Plain, radBusStages.writeP1Plain, io.writeP1Plain );
+	radStageMerge( out.writeP2,      radBusStages.writeP2,      io.writeP2 );
+	out.readBAStalls  += io.readBAStalls;
+	out.writeBAStalls += io.writeBAStalls;
+	out.writeTurnBAStalls += io.writeTurnBAStalls;
+	return out;
+}
 // stageSynced of the most recent radDirectRead: PMCCNTR just after its
 // BUS_RESYNC, i.e. the falling edge that began the cycle the read occupied,
 // to within one GPLEV0 poll. CRADBus::lastReadCycleStartHostCycles() hands it
@@ -599,6 +625,23 @@ static bool radLastWriteMinimal = false;
 // essentially what K478 measured, so no archived number silently changes
 // meaning. See the note in rad_bus.h.
 bool radBusStageTimingEnabled = true;
+// K560 instrument: software time between two physical accesses. Back-to-back
+// accesses cost two C64 cycles only while this gap stays under one cycle
+// (1369 ARM, NTSC); K559 measured 2.39, so part of the population is over.
+// gap = this access's entry stamp minus the previous access's done stamp,
+// 128 ARM a bin, bin 33 = 4224 and up. Class 0 VIC read, 1 CIA1 read, 2 VIC
+// write. Updated in the post-access accounting only.
+u32 radIOGapHist[ 3 ][ 34 ];
+static u64 radIOGapLastDone = 0;
+static inline void radIOGapNote( u32 cls, u64 entry, u64 done )
+{
+	if ( cls < 3 )
+	{
+		const u64 gap = entry - radIOGapLastDone;
+		radIOGapHist[ cls ][ gap >= 33u * 128u ? 33u : (u32)( gap >> 7 ) ]++;
+	}
+	radIOGapLastDone = done;
+}
 u32 radBusStampCost = 0;
 
 void radCalibrateStampCost()
@@ -747,11 +790,13 @@ __attribute__((noinline)) u8 radDirectRead( u16 addr, bool forceRAM )
 	// the window: moving work across these primitives is exactly what the C128
 	// positional diagnostics caught changing results from an identical source
 	// sequence (rad_lowlevel.h:35-37), and measuring must not be what does it.
-	radAccumRead( radBusStages, stageEntry, stageSynced, stageRising,
-	              stageDone );
-	if ( ioWindow )
-		radAccumRead( radBusStagesIO, stageEntry, stageSynced, stageRising,
-	              stageDone );
+	// K565: ONE accumulator body per access. radBusStages holds the accesses
+	// outside $D000-$DFFF; radBusStagesAll() adds the two for the capture.
+	radAccumRead( ioWindow ? radBusStagesIO : radBusStages, stageEntry,
+	              stageSynced, stageRising, stageDone );
+	// K561 (CODEX): a forced-RAM transfer is DRAM under I/O, not a chip access.
+	radIOGapNote( forceRAM ? 3u : ( addr & 0xFC00 ) == 0xD000 ? 0u
+	            : ( addr & 0xFF00 ) == 0xDC00 ? 1u : 3u, stageEntry, stageDone );
 	return v;
 }
 
@@ -822,11 +867,10 @@ __attribute__((noinline)) void radDirectWrite( u16 addr, u8 value,
 	// That whole cycle IS the K243 pass now (see above), so on a C64 the p1
 	// turnaround bucket no longer contains an idle period and wp1turn - wp1plain
 	// measures the direction turn alone; on a C128 it still holds the second pass.
-	radAccumWrite( radBusStages, payingTurnaround, stageEntry, stageSynced,
-	               stageDriven, stageDone );
-	if ( ioWindow )
-		radAccumWrite( radBusStagesIO, payingTurnaround, stageEntry,
-	               stageSynced, stageDriven, stageDone );
+	radAccumWrite( ioWindow ? radBusStagesIO : radBusStages, payingTurnaround,
+	               stageEntry, stageSynced, stageDriven, stageDone );
+	radIOGapNote( ( !forceRAM && ( addr & 0xFC00 ) == 0xD000 ) ? 2u : 3u,
+	              stageEntry, stageDone );
 }
 
 static inline void busDiagRawWrite( u16 addr, u8 value )
@@ -8417,11 +8461,24 @@ void CRADBus::signalAlive()
 // between bit reads, inserting a bus transaction that shifted the next sample
 // late. 150us is above anything inside an active transfer and far below the
 // interval between keyboard scans.
+// K565: the 150us threshold in host cycles, computed once. It used to be a
+// virtual call, a 64-bit multiply and a 64-bit divide on every physical read
+// and write, in the stretch between the caller and BUS_RESYNC -- software that
+// counts against the one-cycle gap between two accesses (see the "iogap"
+// histogram). A zero rate is not cached, so a bus asked before its clock is
+// known still gets the right answer later.
+u64 CRADBus::idleThresholdCycles()
+{
+	if ( m_IdleThresholdCycles ) return m_IdleThresholdCycles;
+	const u64 rate = hostCyclesPerSec();
+	m_IdleThresholdCycles = rate ? ( rate * 150 / 1000000 ) : 0;
+	return m_IdleThresholdCycles;
+}
+
 void CRADBus::primeAfterIdle()
 {
 	const u64 now  = hostCycles();
-	const u64 rate = hostCyclesPerSec();
-	const u64 idle = rate ? ( rate * 150 / 1000000 ) : 0;	// 150us
+	const u64 idle = idleThresholdCycles();	// 150us
 
 	if ( idle && ( now - m_LastTransferCycles ) >= idle )
 	{
@@ -8479,8 +8536,7 @@ void CRADBus::writeRAM( u16 addr, u8 value )
 	// Same-polarity cold-write protection as write(), but deliberately leave
 	// /GAME released so the prepared $01=$34 host stores into physical DRAM.
 	const u64 nowW  = hostCycles();
-	const u64 rateW = hostCyclesPerSec();
-	const u64 idleW = rateW ? ( rateW * 150 / 1000000 ) : 0;
+	const u64 idleW = idleThresholdCycles();
 	if ( idleW && ( nowW - m_LastTransferCycles ) >= idleW )
 	{
 		radDirectWrite( 0x02FE, 0xA6, true );
@@ -8503,8 +8559,7 @@ void CRADBus::write( u16 addr, u8 value )
 	// ($DC0D/$D019) and IEC handshakes ($DD00).
 	{
 		const u64 nowW  = hostCycles();
-		const u64 rateW = hostCyclesPerSec();
-		const u64 idleW = rateW ? ( rateW * 150 / 1000000 ) : 0;
+		const u64 idleW = idleThresholdCycles();
 		if ( idleW && ( nowW - m_LastTransferCycles ) >= idleW )
 		{
 			RAD_SPOKE( 0x02FE, 0xA6 );

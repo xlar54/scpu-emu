@@ -321,3 +321,90 @@ in K554-K557 did not move these: what is left is bus-side.
 | W D07A+D07B | 393220 | 786454 | 6.00 | 12.00 |
 | W D07B | 131076 | 41032 | 2.00 | 0.63 |
 | NOP AGAIN | 140864 | 142072 | - | - |
+
+## K558 on the card: posted colour RAM writes (2027-01-01, typed by Scott)
+
+COLOUR_POST 1: a colour RAM write made at 20MHz is recorded and delivered
+with the mirror traffic instead of being a synchronous bus write.
+
+| Row | Real cycles | K557 | K558 | Real per unit | K557 | K558 |
+|---|---:|---:|---:|---:|---:|---:|
+| W D800 SAME | 65540 | 156830 | 67059 | 1.00 | 2.39 | 1.02 |
+| W D800 CHANGE | 65540 | 165056 | 68954 | 1.00 | 2.52 | 1.05 |
+| R D800 | 30218 | 33574 | 34285 | 0.46 | 0.51 | 0.52 |
+
+scpuanim, real / K557 / K558 FPS: PLASMA 307.6 / 192.6 / 282.3 (63% -> 92%
+of real); SCROLL 961.7 / 838.2 / 838.7; BITMAP 234.3 / 224.3 / 225.1.
+Mario and Metal Dust checked on the machine: OK.
+
+## K559-K563: synchronous VIC/CIA access cost (2027-01-01, typed by Scott)
+
+C64 cycles per access, scpubench2 page 2 (loop is one access + DEX + BNE):
+
+| Row | Real | K558 | K559 | K562 | Note |
+|---|---:|---:|---:|---:|---|
+| R D012 | 2.00 | 3.00 | 2.39 | 2.76 | K559: no precise pre-access settle in turbo |
+| W D020 | 2.00 | 3.00 | 2.39 | 2.76 | K562: interrupt sample staggered, WORSE, removed in K563 |
+| R DC01 | 2.00 | 2.39 | 2.39 | 2.55 | |
+
+scpuanim PLASMA: K558 282.3, K559 282.2, K562 272.6 FPS (real 307.6).
+
+Why 2.39. An access ends at a PHI2 falling edge and the next one catches the
+next edge, so back-to-back accesses cost two cycles only while the software
+between them stays under roughly 1150-1250 ARM cycles. Measured with the
+"iogap" histogram in the reset capture (K560, 128 ARM a bin): without a batch
+boundary in the gap, CIA 640-900 and VIC 900-1150; with one, CIA 1280-1535
+and VIC read 1536-1790. A boundary (one per 8 instructions) is about 200 ARM
+of tick plus about 240 of interrupt sample; there is no hidden wait in it.
+Splitting the two across different gaps makes two gaps miss instead of one.
+Closing the rest needs about 300-600 ARM off the per-access path itself.
+
+K564 (one colour allowance query per installment; sweep guarded; per-stop
+poll cap): PLASMA 280.5 FPS (K563 274.0, K559 282.2, real 307.6); W D800
+SAME 1.02, W D800 CHANGE 1.08, R D800 0.53.
+
+K564 W D020 read 2.58 where K563 read 2.39 with no change on that path: a
+16-byte code shift and an 8-byte shift of every embedded CSuperCPU member
+(CODEX, from the two ELF files). Builds are NOT comparable below a few per
+cent; new CSuperCPU members go at the class tail.
+
+K568-K573 were measured by the firmware itself (see "Unattended runs" below),
+and K570 compared settings inside ONE binary, which removes the layout effect
+(two identical runs agree to about 0.03% on the I/O rows):
+
+| batch | R D012 | W D020 | R DC01 | NOP  | PLASMA |
+|-------|--------|--------|--------|------|--------|
+| 8     | 2.39   | 2.40   | 2.39   | 2.03 | 280.3  |
+| 16    | 2.23   | 2.24   | 2.23   | 2.12 | 274.1  |
+| 32    | 2.19   | 2.19   | 2.19   | 2.32 | 254.0  |
+
+A longer batch is not a gain: I/O stops at 2.19 while plain code and PLASMA
+get slower and interrupt sampling gets coarser. K571 tried shrinking the batch
+toward the end of the budget instead of single-stepping the last 80 cycles; it
+passed the host Mario and Metal Dust runs and then did not boot on the card.
+Both are removed. Register access stays at 2.39 (real 2.00).
+
+K573 (the build kept): R D012 2.39, W D020 2.43, R DC01 2.39, W D800 SAME 1.02,
+W D800 CHANGE 1.08, PLASMA 278.2, SCROLL 830.6, BITMAP 226.0 (K572, same code,
+other layout: W D020 2.40, PLASMA 281.4). Mario and Metal Dust fine on both.
+
+## Unattended runs
+
+The firmware can run these programs itself and save the screens to the Pi card,
+so nobody has to load, type or photograph anything. On the Pi card:
+
+- copy `scpubench2.prg` to `SCPU/autobench.prg` and `scpuanim.prg` to
+  `SCPU/autobench2.prg`;
+- delete `SCPU/autobench.txt`.
+
+Power on. Eight seconds after BASIC is up the firmware pokes the first program
+into memory, types RUN, records each finished page, presses the key between
+pages, runs the second program, writes `SCPU/autobench.txt` plus the usual
+reset capture, and resets. The next boot is an ordinary one and turns the
+border green to say the report is complete. A run whose report did not reach
+the card is retried up to three times and never shows green.
+
+`SCPU/autobench.var`, a list of up to eight integers, repeats the whole run
+once per value and records the value in each section header, for comparing a
+setting inside one binary. The value drives nothing until code is wired to it.
+Neither file is part of `make sdcard` or a release.

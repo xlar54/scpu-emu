@@ -99,6 +99,7 @@ struct RADBusAccessStats
 // B's throughput question needs.
 extern RADBusAccessStats radBusStages;
 extern RADBusAccessStats radBusStagesIO;
+RADBusAccessStats radBusStagesAll();	// K565: non-I/O + I/O
 
 // DIAG_MINIMAL 1 clears this; default true, so a default boot measures what
 // K478 measured plus one load and one branch per accumulator.
@@ -127,6 +128,7 @@ extern RADBusAccessStats radBusStagesIO;
 // scpuLineStage() already prints 0 for a zero count, so a gated run reads as
 // empty buckets rather than dividing by zero.
 extern bool radBusStageTimingEnabled;
+extern u32 radIOGapHist[ 3 ][ 34 ];	// K560, see rad_bus.cpp
 
 // Cost of one back-to-back stamp pair, taken as the minimum of 64 samples: the
 // counter is monotonic and uncontended on core 0, so the floor is the real
@@ -333,6 +335,8 @@ public:
 	// transfer of the same polarity.  Keep the timestamp and counters here so
 	// runtime diagnostics can prove that the protection is active.
 	u64 m_LastTransferCycles;
+	u64 m_IdleThresholdCycles = 0;	// K565, see idleThresholdCycles()
+	u64 idleThresholdCycles();
 	volatile u64 m_Transfers;
 	volatile u64 m_SerialTransfers;
 	u64 m_ReadPrimes;
