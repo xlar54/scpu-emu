@@ -5,7 +5,9 @@
 ; It ends on a SUMMARY page; SPACE steps through the detail pages, Q quits.
 ;
 ;   SUMMARY  seven headline figures, each beside the figure a real CMD
-;            SuperCPU 64 gave and as a percentage of it, and one overall score
+;            SuperCPU 64 gave and as a percentage of it, and one accuracy score
+;            (100 less each row's distance from the real figure, averaged;
+;            a row that is too fast loses as much as one too slow)
 ;   CPU      scpubench2 page 1: one instruction per row (CYCLES, T, N)
 ;   BUS      scpubench2 page 2: everything that touches the C64
 ;   DISPLAY  scpuanim: PLASMA, SCROLL, BITMAP in cycles and frames a second
@@ -516,7 +518,7 @@ pg0     lda #<s_t0
         lda #6
         jsr fpsrow
 
-        ; overall = mean of the seven percentages
+        ; accuracy = mean of the seven rows' closeness to the real card
         lda #<s_ov
         ldy #>s_ov
         jsr prstr
@@ -597,14 +599,22 @@ lowb    jsr realden             ; lower is better: real * 100 / value
         dex
         bpl -
 sv2     jsr div32
-prpct   clc
-        lda tot
-        adc num
+prpct   lda num+1               ; accuracy: a row counts 100 less its distance
+        bne pzero               ; from 100 either way, so too fast costs as
+        lda num                 ; much as too slow and the two cannot cancel
+        cmp #101
+        bcc padd
+        lda #200
+        sec
+        sbc num
+        bcs padd
+pzero   lda #0
+padd    clc
+        adc tot
         sta tot
-        lda tot+1
-        adc num+1
-        sta tot+1
-        lda #6
+        bcc +
+        inc tot+1
++       lda #6
         jsr prdec
         lda #13
         jmp CHROUT
@@ -1030,8 +1040,8 @@ s_n3    .text "VIC/CIA ACCESS", 0
 s_n4    .text "PLASMA FPS    ", 0
 s_n5    .text "SCROLL FPS    ", 0
 s_n6    .text "BITMAP FPS    ", 0
-s_ov    .text 13, "OVERALL ", 0
-s_ov2   .text "% OF A REAL SUPERCPU 64", 13, 13
+s_ov    .text 13, "ACCURACY ", 0
+s_ov2   .text "% VS A REAL SUPERCPU 64", 13, 13
         .text "WRITE AND ACCESS ROWS: C64 CYCLES EACH", 13
         .text "1024 FRAMES PER ANIMATION", 13, 0
 s_hint  .text 13, "SPACE = NEXT PAGE   Q = QUIT", 0

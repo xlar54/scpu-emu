@@ -12,7 +12,7 @@ SUMMARY page. SPACE steps through the pages, Q quits.
 
 | Page | What it shows |
 |---|---|
-| SUMMARY | seven headline figures, each beside the real card's figure and as a percentage of it, and one overall score |
+| SUMMARY | seven headline figures, each beside the real card's figure and as a percentage of it, and one ACCURACY score: 100 less each row's distance from the real figure in either direction, averaged, so a too-fast row cannot cancel a too-slow one |
 | CPU | one instruction per row: raw cycles, `T` (time per instruction in 20 MHz ticks) and `N` (the documented cycle count). `T` = `N` on an ideal machine |
 | BUS | everything that touches the C64: screen and colour RAM, VIC, CIA, SuperCPU registers |
 | DISPLAY | PLASMA, SCROLL and BITMAP, 1024 frames each, in cycles and frames a second |
