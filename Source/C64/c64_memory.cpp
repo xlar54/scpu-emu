@@ -682,6 +682,15 @@ void CC64Memory::reset()
 	for ( u32 i = 0; i < SCPU_VSP_TRACE_SIZE; i++ )
 		m_VSPTrace[ i ] = VSPTimingEvent{};
 	m_EmuCycles = 0;
+	// K556 (CODEX review of K553): the posted-slot state is stamped on the
+	// clock that was just restarted. Left alone, 2000 stores before a reset
+	// made the first store after it wait 888 C64 cycles.
+	m_MirrorPaceFreeAt = 0;
+	m_MirrorPaceLag = 0;
+	m_MirrorPaceBalance = 0;
+	m_MirrorPaceSeenDelivered = m_Mirror ? m_Mirror->m_BytesFlushed : 0;
+	m_TurboCreditBlock = false;
+	m_TurboCreditSeenDelivered = m_MirrorPaceSeenDelivered;
 	m_C64ClockBase = 0;
 	m_EmuAtRateChange = 0;
 	m_C64FactorInUse = effectiveCIAFactor();
@@ -718,6 +727,7 @@ void CC64Memory::reset()
 	m_CIA2TAKnown = m_CIA2TBKnown = true;
 	m_CIA2PendUnknown = 0;
 	m_CIA2ICRPolled = false;
+	m_CIA2ICRSeen = false;
 	m_CIA2ICRPending = 0;
 	m_CIA2ArmPending = 0;
 	m_BusEventCount = 0;
@@ -826,7 +836,17 @@ void CC64Memory::noteVSPRasterAnchor( u8 raster )
 // inline without it. See the note on mirrorRamWrite.
 void CC64Memory::mirrorRamWriteAccepted( u16 a, u8 v )
 {
-	if ( m_Mirror->onRamWrite( a, v ) )
+	const bool accepted = m_Mirror->onRamWrite( a, v );
+	// K553: the posted slot is charged for every write the optimisation mode
+	// mirrors, including the ones the sink drops because the byte is unchanged.
+	// K554: the inline window in mirrorRamWrite already proved the address is
+	// inside the mode's range, and the only rule shouldMirror() adds inside it
+	// is the under-I/O one, so only $Dxxx needs the second virtual call.
+	if ( m_MirrorPaceCap && !m_MirrorStretchEnable && !m_PostedWriteTimingEnable
+	     && ( accepted || ( a & 0xF000u ) != 0xD000u
+	          || m_Mirror->mirrorsAddress( a ) ) )
+		noteTimingEvent( BUS_EVENT_MIRROR_PACE );
+	if ( accepted )
 	{
 		noteMirrorWrite();
 		// K526: every flush site is gated on !iecBusActive(), so a loader that
@@ -1448,6 +1468,7 @@ void CC64Memory::freezeIRQEventRing()
 // a repaired IRQ before it was serviced. Only a real IRQ take may do this.
 void CC64Memory::noteIRQTaken()
 {
+	m_TurboCreditBlock = true;		// K553
 	noteIRQEvent( 1, 0, 0 );
 	// K517: the interrupt is taken, so a repaired level has done its work and
 	// the compare the handler is about to write is a fresh one. The next pin
@@ -2128,8 +2149,17 @@ u8 CC64Memory::read8( scpu_addr_t addr )
 				if ( m_CIA2PollFine )
 				{
 					m_CIA2ICRPollReads++;
+					// K553: POLLING is two reads inside one window. A single
+					// read is the ordinary "clear whatever is pending" idiom
+					// at the top of a program, and treating it as polling put
+					// the next twelve frames on per-instruction ticks: the
+					// first row of Tools/bench/scpubench2 after a LOAD took
+					// 322177 C64 cycles against 170640 for the same loop later.
+					const bool again = m_CIA2ICRSeen
+					    && m_EmuCycles - m_CIA2ICRReadAt <= SCPU_CIA2_POLL_WINDOW;
+					m_CIA2ICRSeen = true;
 					m_CIA2ICRReadAt = m_EmuCycles;
-					if ( !m_CIA2ICRPolled )
+					if ( again && !m_CIA2ICRPolled )
 					{
 						m_CIA2ICRPolled = true;
 						m_CIA2ICRPollArms++;
@@ -3014,6 +3044,68 @@ void CC64Memory::iecAlignAccess( u32 fifths )
 	m_IECAlignWaitHost += now - from;
 }
 
+// K553 MIRROR_PACE. `writes` mirrored-RAM writes were made during the tick
+// that just retired nCycles; returns the CPU cycles of REAL time the pacer must
+// additionally wait. The posted slot lives on its own clock (the guest's clock
+// plus every stall so far), so the guest's cycle ledger never sees a stall.
+// A write is accepted when the slot is free; the slot then stays busy to the
+// next C64 cycle boundary, or for a whole cycle when it was accepted on one --
+// the same rule as the MIRROR_STRETCH model in tickFast. Back-to-back writes
+// therefore settle at exactly one C64 cycle each, and a write followed by a
+// cycle or more of other work costs nothing.
+u32 CC64Memory::mirrorPaceCharge( u32 writes, u32 nCycles, u64 perC64 )
+{
+	// Bus time the write buffer has spent delivering since the last look: one
+	// C64 cycle a byte, banked up to a few frames' worth.
+	const u64 delivered = m_Mirror ? m_Mirror->m_BytesFlushed : 0;
+	// K557 (CODEX review of K556): the sink's resetStats() zeroes this counter,
+	// and CSuperCPU::reset() calls it AFTER CC64Memory::reset() has taken its
+	// baseline. A count below the baseline is a restarted counter, never
+	// negative delivery: rebase, or the unsigned difference wraps into a false
+	// debt (954 C64 cycles on the first write after 1000 delivered bytes).
+	if ( delivered < m_MirrorPaceSeenDelivered )
+		m_MirrorPaceSeenDelivered = delivered;
+	s64 balance = m_MirrorPaceBalance
+	            + (s64)( ( delivered - m_MirrorPaceSeenDelivered ) * perC64 );
+	m_MirrorPaceSeenDelivered = delivered;
+	const s64 bank = (s64)( 4096u * perC64 );
+	if ( balance > bank ) balance = bank;
+
+	// The writes are spread evenly over the tick: the pace clock between two
+	// of them advances by their share of the tick's own cycles.
+	const u64 step = nCycles / writes;
+	u64 t = m_EmuCycles - nCycles + m_MirrorPaceLag;
+	u64 wait = 0;
+	for ( u32 i = 0; i < writes; i++ )
+	{
+		t += step;
+		if ( t < m_MirrorPaceFreeAt )
+		{
+			wait += m_MirrorPaceFreeAt - t;
+			t = m_MirrorPaceFreeAt;
+		}
+		const u64 phase = t % perC64;
+		m_MirrorPaceFreeAt = t + ( phase ? perC64 - phase : perC64 );
+	}
+	// K556: the part handed to the pacer is added to m_EmuCycles by the caller,
+	// so only the part covered by deliveries stays on the private clock.
+	const s64 floor = -(s64)( (u64)m_MirrorPaceCap * perC64 );
+	u64 debt = 0;
+	if ( balance - (s64)wait >= floor )
+		balance -= (s64)wait;
+	else
+	{
+		debt = (u64)( (s64)wait - ( balance - floor ) );
+		balance = floor;
+	}
+	m_MirrorPaceBalance = balance;
+	m_MirrorPaceWaitCycles += debt;
+	m_MirrorPaceCoveredCycles += wait - debt;
+	if ( debt > 0xFFFFu ) debt = 0xFFFFu;
+	m_MirrorPaceLag += wait - debt;
+	return (u32)debt;
+}
+
 void CC64Memory::tickSettle( bool iecActive )
 {
 	u64 now = m_C64->hostCycles();
@@ -3167,6 +3259,24 @@ void CC64Memory::tickSettle( bool iecActive )
 		const u64 wasAnchor = m_PacingAnchor;
 		m_PacingAnchor = now;
 		m_PacingDebtCycles = 0;
+		// K553 TURBO_CREDIT; see the note on m_TurboCreditCycles. Turbo only:
+		// lockable is explicit 1MHz and iecActive is the serial hold, and both
+		// keep their own arms below exactly as they were.
+		if ( m_TurboCreditCycles && !lockable && !iecActive )
+		{
+			const u64 delivered = m_Mirror ? m_Mirror->m_BytesFlushed : 0;
+			if ( !m_TurboCreditBlock && delivered == m_TurboCreditSeenDelivered )
+			{
+				// The predicate above is now - wasAnchor >= owed, so carried
+				// is never in the future. Keep it, or the cap if it is older.
+				const u64 carried = wasAnchor + owed;
+				const u64 oldest  = now - (u64)m_TurboCreditCycles * perC64;
+				m_PacingAnchor = ( (s64)( carried - oldest ) >= 0 ) ? carried : oldest;
+				m_TurboCreditEntries++;
+			}
+			m_TurboCreditBlock = false;
+			m_TurboCreditSeenDelivered = delivered;
+		}
 		if ( lockable && perC64 )
 		{
 			// K448 measured this branch instead of assuming it: 388991 entries
@@ -3349,6 +3459,7 @@ void CC64Memory::tickSettle( bool iecActive )
 	// simply absorbs this one's overshoot.
 	m_PacingAnchor += owed;
 	m_PacingDebtCycles = 0;
+	m_TurboCreditBlock = false;		// K553: on time, nothing to carry or forgive
 
 	// AFTER the spin, deliberately. The spin is what makes the emulated
 	// boundary and real time coincide, so this is the only point in a settle

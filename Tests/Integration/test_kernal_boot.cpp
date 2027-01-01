@@ -3210,6 +3210,12 @@ TEST( integration_polled_masked_cia2_timer_keeps_fine_ticks )
 	m.tickFast( 4 );
 	CHECK( !m.fineTicksFlag() );		// masked, unpolled: batched
 
+	// K553: one read is the "clear what is pending" idiom, not polling.
+	(void)m.read8( 0xDD0D );
+	CHECK( !m.fineTicksFlag() );
+	m.tickFast( 4 );
+	CHECK( !m.fineTicksFlag() );
+
 	(void)m.read8( 0xDD0D );			// the program polls the ICR
 	CHECK( m.fineTicksRequired() );
 	CHECK( m.fineTicksFlag() );
@@ -3352,3 +3358,201 @@ TEST( integration_keyboard_row_read_is_confirmed_by_a_second_read )
 	CHECK_EQ( m.read8( 0xDC01 ), 0x7F );
 	CHECK_EQ( bus.m_DC01Reads, 1u );
 }
+
+// --- K553: TURBO_CREDIT and MIRROR_PACE --------------------------------------
+// Both are real-time pacing only, so the instrument is the host clock: how
+// much of it a tick consumes. StallHostBus models the Pi's 1368 clock counts
+// per C64 cycle, and a paced tick of 20 turbo cycles spins for about that long.
+
+static u64 k553Tick( StallHostBus &bus, CC64Memory &mem, u32 cycles )
+{
+	const u64 before = bus.now;
+	mem.tickFast( cycles );
+	return bus.now - before;
+}
+
+TEST( turbo_credit_makes_up_compute_lag_and_stops_at_its_cap )
+{
+	const u64 P = StallHostBus::PER_C64;
+	for ( u32 credit = 0; credit <= 4; credit += 4 )
+	{
+		StallHostBus bus;
+		CC64Memory mem;
+		mem.attachBus( &bus );
+		mem.setPacing( bus.rate, SCPU_TURBO_HZ );
+		mem.m_TurboCreditCycles = credit;
+		for ( u32 i = 0; i < 4; i++ ) k553Tick( bus, mem, 20 );
+		// On pace: one C64 cycle of guest work takes one C64 cycle.
+		const u64 paced = k553Tick( bus, mem, 20 );
+		CHECK( paced > P - P / 8 && paced < P + P / 8 );
+
+		// The interpreter falls two C64 cycles behind, with no bus access:
+		// three cycles pass while the guest retires one.
+		bus.now += 3 * P;
+		k553Tick( bus, mem, 20 );
+		const u64 next1 = k553Tick( bus, mem, 20 );
+		const u64 next2 = k553Tick( bus, mem, 20 );
+		const u64 next3 = k553Tick( bus, mem, 20 );
+		if ( credit == 0 )
+		{
+			// K552: the lag is forgiven, everything after it waits in full.
+			CHECK( next1 > P - P / 8 );
+			CHECK( next2 > P - P / 8 );
+			CHECK_EQ( mem.m_TurboCreditEntries, (u64)0 );
+		}
+		else
+		{
+			// The two cycles are made up by the two ticks that follow...
+			CHECK( next1 < P / 8 );
+			CHECK( next2 < P / 8 );
+			// ...and not a cycle more.
+			CHECK( next3 > P - P / 4 && next3 < P + P / 8 );
+			CHECK( mem.m_TurboCreditEntries >= (u64)1 );
+
+			// Ten cycles behind is capped at four.
+			bus.now += 11 * P;
+			k553Tick( bus, mem, 20 );
+			u32 freeTicks = 0;
+			for ( u32 i = 0; i < 12; i++ )
+				if ( k553Tick( bus, mem, 20 ) < P / 8 ) freeTicks++;
+			CHECK_EQ( freeTicks, 4u );
+		}
+	}
+}
+
+TEST( turbo_credit_is_not_carried_across_an_interrupt_a_bus_access_or_a_delivery )
+{
+	const u64 P = StallHostBus::PER_C64;
+	struct Sink : IMirrorSink
+	{
+		bool onRamWrite( u16, u8 ) override { return false; }
+		void flush() override {}
+	};
+	for ( u32 what = 0; what < 3; what++ )
+	{
+		StallHostBus bus;
+		CC64Memory mem;
+		Sink sink;
+		mem.attachBus( &bus );
+		mem.setMirrorSink( &sink );
+		mem.setPacing( bus.rate, SCPU_TURBO_HZ );
+		mem.m_TurboCreditCycles = 4;
+		for ( u32 i = 0; i < 4; i++ ) k553Tick( bus, mem, 20 );
+
+		bus.now += 2 * P;
+		if ( what == 0 ) mem.noteIRQTaken();
+		if ( what == 1 ) (void)mem.read8( 0xD012 );
+		if ( what == 2 ) sink.m_BytesFlushed += 5;
+		const u64 entries = mem.m_TurboCreditEntries;
+		k553Tick( bus, mem, 20 );
+		CHECK_EQ( mem.m_TurboCreditEntries, entries );
+		// Forgiven, exactly as before K553: the next tick waits in full.
+		const u64 next = k553Tick( bus, mem, 20 );
+		CHECK( next > P - P / 8 );
+	}
+}
+
+struct K553PaceSink : IMirrorSink
+{
+	bool changed = true;
+	// K554: the inline window IS the policy range (BASIC optimisation here),
+	// as CWriteBuffer::recomputeMirrorFloor() keeps it.
+	K553PaceSink() { m_MirrorFloor = 0x0400; m_MirrorSpan = 0x0400; }
+	bool onRamWrite( u16 addr, u8 ) override { return changed && mirrorsAddress( addr ); }
+	bool mirrorsAddress( u16 addr ) const override { return addr >= 0x0400 && addr < 0x0800; }
+	void flush() override {}
+};
+
+// One loop iteration of Tools/bench/scpubench2's "W 0400" rows: a store to
+// the screen and nine CPU cycles. Returns C64 cycles of real time per write,
+// in hundredths.
+static u32 k553WriteLoop( u32 pace, bool changed, u32 cyclesPerWrite,
+                          u32 deliverEvery, bool turbo, u16 addr = 0x0400 )
+{
+	StallHostBus bus;
+	CC64Memory mem;
+	K553PaceSink sink;
+	sink.changed = changed;
+	mem.attachBus( &bus );
+	mem.setMirrorSink( &sink );
+	mem.setPacing( bus.rate, turbo ? SCPU_TURBO_HZ : SCPU_NORMAL_HZ );
+	mem.m_MirrorPaceCap = pace;
+	for ( u32 i = 0; i < 8; i++ ) mem.tickFast( 20 );
+	const u64 before = bus.now;
+	const u32 writes = 2000;
+	for ( u32 i = 0; i < writes; i++ )
+	{
+		mem.writeFast( addr, (u8)i );
+		if ( deliverEvery && ( i % deliverEvery ) == 0 ) sink.m_BytesFlushed++;
+		mem.tickFast( cyclesPerWrite );
+	}
+	return (u32)( ( bus.now - before ) * 100 / ( (u64)writes * StallHostBus::PER_C64 ) );
+}
+
+TEST( mirror_pace_charges_back_to_back_mirrored_writes_one_c64_cycle_each )
+{
+	// Off: nine turbo cycles are 0.45 of a C64 cycle (K552 behaviour).
+	const u32 off = k553WriteLoop( 0, true, 9, 0, true );
+	CHECK( off >= 43 && off <= 50 );
+	// On, measured on the real card as 1.00 for a changed AND an unchanged
+	// byte. The first 32 unpaid slots are tolerated, hence a hair under.
+	const u32 chg = k553WriteLoop( 32, true, 9, 0, true );
+	CHECK( chg >= 95 && chg <= 103 );
+	const u32 same = k553WriteLoop( 32, false, 9, 0, true );
+	CHECK( same >= 95 && same <= 103 );
+}
+
+TEST( mirror_pace_leaves_spaced_writes_delivered_writes_and_other_ram_alone )
+{
+	// A write every 51 cycles never finds the slot busy: real card 2.61 for
+	// 51 cycles, i.e. no stall at all.
+	const u32 spaced = k553WriteLoop( 32, true, 51, 0, true );
+	CHECK( spaced >= 250 && spaced <= 262 );
+	// Every byte later delivered over the bus has paid for its own slot.
+	const u32 delivered = k553WriteLoop( 32, true, 9, 1, true );
+	CHECK( delivered >= 43 && delivered <= 50 );
+	// RAM the optimisation mode does not mirror is never charged.
+	const u32 zp = k553WriteLoop( 32, true, 9, 0, true, 0x00FB );
+	CHECK( zp >= 43 && zp <= 50 );
+	// K554: nor is RAM above the mirrored range (the SCPUBENCH2 buffer).
+	const u32 hi = k553WriteLoop( 32, true, 9, 0, true, 0xC000 );
+	CHECK( hi >= 43 && hi <= 50 );
+	// At 1MHz the processor already runs at the bus rate.
+	const u32 slow = k553WriteLoop( 32, true, 9, 0, false );
+	CHECK( slow >= 880 && slow <= 920 );
+}
+
+// K556, from CODEX's review of K553: a posted-slot stall is elapsed time, so the
+// C64 clock the CIA2 deadlines are counted on has to advance with it. Before
+// this, 2000 paced stores took twice the real time the emulated clock showed,
+// and a 100-cycle one-shot armed across them was delivered at 185.
+TEST( mirror_pace_stall_reaches_the_c64_clock_and_does_not_survive_reset )
+{
+	StallHostBus bus;
+	CC64Memory mem;
+	K553PaceSink sink;
+	mem.attachBus( &bus );
+	mem.setMirrorSink( &sink );
+	mem.setPacing( bus.rate, SCPU_TURBO_HZ );
+	mem.m_MirrorPaceCap = 32;
+	for ( u32 i = 0; i < 8; i++ ) mem.tickFast( 20 );
+	const u64 host0 = bus.now;
+	const u64 c640  = mem.c64Now();
+	for ( u32 i = 0; i < 2000; i++ )
+	{
+		mem.writeFast( 0x0400, (u8)i );
+		mem.tickFast( 9 );
+	}
+	const u64 real = ( bus.now - host0 ) / StallHostBus::PER_C64;
+	const u64 emu  = mem.c64Now() - c640;
+	// Back-to-back stores: one C64 cycle each in real time, and the emulated
+	// clock within the tolerated 32 unpaid slots (plus rounding) of it.
+	CHECK( real >= 1900 && real <= 2060 );
+	CHECK( emu + 40 >= real && emu <= real + 4 );
+
+	mem.reset();
+	CHECK_EQ( mem.m_MirrorPaceLag, 0u );
+	CHECK_EQ( mem.m_MirrorPaceFreeAt, 0u );
+	CHECK( mem.m_MirrorPaceBalance == 0 );
+}
+

@@ -73,6 +73,7 @@ CREU::CREU()
 	  m_C64Shadow( 0 ), m_REUShadow( 0 ), m_LengthShadow( 0 ),
 	  m_IRQPending( false ), m_EndOfBlock( false ), m_Fault( false ),
 	  m_PendingFF00( false ),
+	  m_InTransfer( false ),
 	  m_Transfers( 0 ), m_BytesMoved( 0 ), m_VerifyFaults( 0 ),
 	  m_LastTransferCycles( 0 )
 {
@@ -133,12 +134,14 @@ void CREU::reset()
 	m_EndOfBlock = false;
 	m_Fault = false;
 	m_PendingFF00 = false;
+	m_InTransfer = false;
 	m_LastTransferCycles = 0;
 }
 
 bool CREU::read( u16 addr, u8 &value )
 {
 	if ( addr < REU_REG_FIRST || addr > REU_REG_LAST ) return false;
+	if ( m_InTransfer ) return false;	// K552: deselected during its own DMA
 	if ( !m_Size )
 	{
 		// No unit fitted: leave the access alone entirely rather than
@@ -197,6 +200,7 @@ bool CREU::write( u16 addr, u8 value )
 {
 	if ( addr < REU_REG_FIRST || addr > REU_REG_LAST ) return false;
 	if ( !m_Size ) return false;
+	if ( m_InTransfer ) return false;	// K552: deselected during its own DMA
 
 	switch ( addr )
 	{
@@ -298,6 +302,11 @@ void CREU::executeTransfer()
 	bool fault = false;
 	u32 moved = 0;
 
+	// K552 (CODEX K551 review): while the controller drives the bus it does
+	// not answer at its own addresses -- read() and write() decline, so a
+	// transfer whose C64 range covers $DF00-$DF0A can neither acknowledge its
+	// own interrupt nor rewrite the address shadows autoload restores from.
+	m_InTransfer = true;
 	while ( remaining-- )
 	{
 		const u32 reuOffset = reu & m_AddressMask;
@@ -341,8 +350,13 @@ void CREU::executeTransfer()
 		if ( !fixREU ) reu = reu + 1;
 	}
 
+	m_InTransfer = false;
+
 	m_BytesMoved += moved;
-	m_LastTransferCycles = moved;	// one byte per cycle while it holds the bus
+	// One C64 cycle per byte while it holds the bus; a swap reads and writes
+	// each byte, so two. K552: reported to the host, which owns the clocks.
+	m_LastTransferCycles = type == REU_XFER_SWAP ? moved * 2 : moved;
+	m_Host->reuHostElapsed( m_LastTransferCycles );
 
 	if ( m_Command & REU_CMD_AUTOLOAD )
 	{

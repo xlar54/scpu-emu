@@ -447,12 +447,12 @@ TEST( ram_watch_is_free_when_disarmed_and_records_old_and_new_when_armed )
 	CC64Memory &mem = w.mem;
 
 	mem.setRAMWatch( 0x10000u, 0x10000u );
-	const u16 bare = mem.m_WriteNotifyPages;
+	const u64 bare = mem.m_WriteNotifyPages;
 	mem.setRAMWatch( 0x9F88u, 0x10000u );
 	// Exactly one bit more, and it is page $9. Nothing else about the gate
 	// moves, which is what makes RAM_WATCH 0 a bit-for-bit bisect.
-	CHECK_EQ( (u32)( mem.m_WriteNotifyPages & ~bare ), 1u << 9 );
-	CHECK_EQ( (u32)( bare & ~mem.m_WriteNotifyPages ), 0u );
+	CHECK( ( mem.m_WriteNotifyPages & ~bare ) == ( 1ULL << ( 0x9F88 >> 10 ) ) );
+	CHECK( ( bare & ~mem.m_WriteNotifyPages ) == 0 );
 
 	mem.m_RAM[ 0x9F88 ] = 0x20;
 	mem.writeFast( 0x9F88, 0x40 );
@@ -460,7 +460,7 @@ TEST( ram_watch_is_free_when_disarmed_and_records_old_and_new_when_armed )
 	// written repeatedly with the value it already held -- is invisible unless
 	// writes and changes are counted separately.
 	mem.writeFast( 0x9F88, 0x40 );
-	mem.writeFast( 0x9F89, 0x11 );		// same page, not the watched address
+	mem.writeFast( 0x9F89, 0x11 );		// same block, not the watched address
 	CHECK_EQ( mem.m_WatchWrites, 2u );
 	CHECK_EQ( mem.m_WatchChanges, 1u );
 	CHECK_EQ( (u32)mem.m_WatchRing[ 0 ].addr, 0x9F88u );
@@ -472,5 +472,77 @@ TEST( ram_watch_is_free_when_disarmed_and_records_old_and_new_when_armed )
 	CHECK_EQ( mem.m_WatchRing[ 0 ].pc, 0u );
 
 	mem.setRAMWatch( 0x10000u, 0x10000u );
-	CHECK_EQ( (u32)mem.m_WriteNotifyPages, (u32)bare );
+	CHECK( mem.m_WriteNotifyPages == bare );
+}
+
+// K557: the (dp) / (dp),Y fast case reads both pointer bytes through ONE
+// production readWindow( ptr, 2 ) when it can. The CPU differential suite runs
+// on a logging bus with no fast bus, so it never takes that arm (CODEX's note
+// on K557). This runs the four opcodes on the real memory map, fast path
+// against generic path, over the pointer placements where the window and the
+// two-read fallback differ: ordinary, the page-0 edge (high byte wraps),
+// $0000/$0001 (the CPU port, which the window must decline), a 4K boundary,
+// and a non-zero D register in both modes.
+TEST( indirect_pointer_window_matches_two_reads_on_the_production_map )
+{
+	static CHostBus bus;
+	static CC64Memory mem;
+	static CSuperCPUMemoryMap map;
+	static CW65C816 cpu;
+	mem.attachBus( &bus ); mem.reset();
+	map.attachBank0( &mem ); cpu.attachFastBus( &map ); cpu.reset();
+	for ( u32 a = 2; a < 0xA000; a++ ) mem.m_RAM[ a ] = (u8)( a * 167u + ( a >> 8 ) * 13u + 5u );
+
+	static const u8  ops[] = { 0xB1, 0x91, 0xB2, 0x92 };
+	static const u16 dvals[] = { 0x0000, 0x0F00, 0x0FF8, 0x1234 };
+	static const u8  zps[] = { 0x00, 0x01, 0x02, 0x40, 0xFB, 0xFE, 0xFF, 0x07 };
+	u32 mismatches = 0, runs = 0;
+	for ( u32 e = 0; e < 2; e++ )
+	for ( u32 o = 0; o < 4; o++ )
+	for ( u32 d = 0; d < 4; d++ )
+	for ( u32 z = 0; z < 8; z++ )
+	for ( u32 y = 0; y < 3; y++ )
+	{
+		u16 outC[ 2 ], outPC[ 2 ]; u8 outP[ 2 ]; u64 outCyc[ 2 ];
+		u32 target[ 2 ] = { 0, 0 }; u8 stored[ 2 ] = { 0, 0 };
+		for ( u32 pass = 0; pass < 2; pass++ )
+		{
+			// Keep the data address in plain RAM whatever the pointer bytes
+			// are: DBR 0 and the pointer's own value decide it, so restore
+			// any byte a store changed before the second pass.
+			cpu.m_E = ( e == 1 ); cpu.m_P = 0x30; cpu.applyE();
+			cpu.m_C = 0x5AA5; cpu.m_X = 0; cpu.m_Y = (u16)( y * 0x7F );
+			cpu.m_S = 0x01F0; cpu.m_D = dvals[ d ]; cpu.m_DBR = 0; cpu.m_PBR = 0;
+			cpu.m_PC = 0x8000;
+			mem.m_RAM[ 0x8000 ] = ops[ o ]; mem.m_RAM[ 0x8001 ] = zps[ z ];
+			const u16 ptr = (u16)( dvals[ d ] + zps[ z ] );
+			// A pointer that lands in I/O or ROM space would make the store
+			// (or a read with side effects) the test's subject; skip those.
+			const u16 hiAddr = ( cpu.m_E && !( dvals[ d ] & 0xFF ) )
+			                 ? (u16)( ( dvals[ d ] & 0xFF00 ) | ( ( ptr + 1 ) & 0xFF ) )
+			                 : (u16)( ptr + 1 );
+			const u16 tgt = (u16)( mem.m_RAM[ ptr ] | ( mem.m_RAM[ hiAddr ] << 8 ) );
+			const u32 ea = (u32)tgt + ( ( ops[ o ] & 1 ) ? cpu.m_Y : 0 );
+			if ( ptr < 2 || hiAddr < 2 || ea < 0x0200 || ea >= 0x9F00 ) { target[ pass ] = 0; break; }
+			const u8 before = mem.m_RAM[ ea ];
+			CW65C816::s_NoFastPath = ( pass == 1 );
+			const u64 c0 = cpu.cycles();
+			cpu.step();
+			CW65C816::s_NoFastPath = false;
+			outC[ pass ] = cpu.m_C; outPC[ pass ] = cpu.m_PC; outP[ pass ] = cpu.m_P;
+			outCyc[ pass ] = cpu.cycles() - c0;
+			target[ pass ] = ea; stored[ pass ] = mem.m_RAM[ ea ];
+			mem.m_RAM[ ea ] = before;
+			if ( pass == 1 )
+			{
+				runs++;
+				if ( outC[ 0 ] != outC[ 1 ] || outPC[ 0 ] != outPC[ 1 ] || outP[ 0 ] != outP[ 1 ]
+				     || outCyc[ 0 ] != outCyc[ 1 ] || stored[ 0 ] != stored[ 1 ]
+				     || target[ 0 ] != target[ 1 ] )
+					mismatches++;
+			}
+		}
+	}
+	CHECK_EQ( mismatches, 0u );
+	CHECK( runs > 200 );		// the filter above must not have skipped everything
 }

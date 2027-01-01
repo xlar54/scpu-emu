@@ -142,6 +142,11 @@ public:
 		if ( m_Memory ) m_Memory->dmaWrite8( addr, value );
 	}
 
+	void reuHostElapsed( u32 c64Cycles ) override
+	{
+		if ( m_Memory ) m_Memory->chargeDMACycles( c64Cycles );
+	}
+
 private:
 	CC64Memory *m_Memory;
 };

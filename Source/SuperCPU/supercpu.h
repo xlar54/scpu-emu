@@ -367,6 +367,8 @@ public:
 	// CC64Memory::tickFast.
 	void setIOStretch( bool e ) { m_Memory.m_IOStretchEnable = e; }
 	void setMirrorStretch( bool e ) { m_Memory.m_MirrorStretchEnable = e; }
+	void setMirrorPace( u32 c64Cycles ) { m_Memory.m_MirrorPaceCap = c64Cycles; }		// K553
+	void setTurboCredit( u32 c64Cycles ) { m_Memory.m_TurboCreditCycles = c64Cycles; }	// K553
 	// Consecutive mirror opportunities skipped because the guest was inside a
 	// cycle-counted raster window, and the lifetime total. The RUN is what
 	// bounds the deferral -- see the guard in runFrame -- and the TOTAL is

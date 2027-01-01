@@ -938,9 +938,12 @@ TEST( reloc_pointer_into_under_io_block_delivers_translated_copy )
 	f.bus.m_Memory[ 0xCFF8 ] = 0xEE;
 	f.mem.writeFast( 0xCFF8, 0x43 );
 
-	// The immediate pointer delivery carried the RELOCATED block -- the first
-	// free one, $C000/64 = 0 -- not the raw $43 the shadow holds.
-	CHECK_EQ( f.bus.m_Memory[ 0xCFF8 ], 0x00 );
+	// K552: the shape is still queued, so the pointer waits for it rather
+	// than going out at once; the relocation is decided all the same. When it
+	// does go it carries the RELOCATED block -- the first free one,
+	// $C000/64 = 0 -- not the raw $43 the shadow holds (checked after flush).
+	CHECK_EQ( f.bus.m_Memory[ 0xCFF8 ], 0xEE );
+	CHECK_EQ( f.wb.heldPointers(), 1u );
 	CHECK_EQ( f.mem.m_RAM[ 0xCFF8 ], 0x43 );		// shadow stays faithful
 	CHECK_EQ( f.mem.m_RelocAllocs, 1u );
 	CHECK_EQ( f.mem.m_PtrReloc[ 0x43 - 0x40 ], 0x00 );
@@ -969,7 +972,11 @@ TEST( reloc_shapes_written_after_the_pointer_forward_per_write )
 	// later shape write is forwarded as it happens.
 	f.bus.m_Memory[ 0xCFF8 ] = 0xEE;
 	f.mem.writeFast( 0xCFF8, 0x52 );			// block $52 = $D480
-	CHECK_EQ( f.bus.m_Memory[ 0xCFF8 ], 0x00 );	// relocated to block 0
+	// K552: the allocation's replay of the block is queued, and until it
+	// lands physical block 0 holds whatever was there -- so the pointer
+	// waits here too.
+	CHECK_EQ( f.bus.m_Memory[ 0xCFF8 ], 0xEE );
+	CHECK_EQ( f.wb.heldPointers(), 1u );
 
 	f.pokeUnderIO( 0xD481, 0xAB );
 	f.wb.flush();
@@ -1167,7 +1174,8 @@ TEST( mirror_floor_never_excludes_an_address_the_policy_would_accept )
 		// drown the number the whole suite is tracked by.
 		u32 violations = 0;
 		for ( u32 a = 0; a < 0x10000; a++ )
-			if ( f.wb.shouldMirror( (u16)a ) && a < f.wb.m_MirrorFloor )
+			if ( f.wb.shouldMirror( (u16)a )
+			     && a - f.wb.m_MirrorFloor >= f.wb.m_MirrorSpan )
 				violations++;
 		CHECK_EQ( violations, 0u );
 	}
@@ -1222,6 +1230,58 @@ TEST( mirror_floor_change_rearms_elimination_for_the_exposed_range )
 	f.poke( 0x01C0, 0x11 );
 	f.wb.flush();
 	CHECK_EQ( f.bus.m_Memory[ 0x01C0 ], (u8)0x11 );
+}
+
+// K554: the window has a top as well. In BASIC optimisation only $0400-$07FF
+// is mirrored, so a store to $C000 must be rejected inline -- that is the
+// SCPUBENCH2 buffer, and on K553 it cost a sink call per store.
+TEST( mirror_span_is_tight_above_the_mirrored_range )
+{
+	WBFixture f;
+	f.wb.setOptMode( SCPU_OPT_BASIC );
+	CHECK_EQ( f.wb.m_MirrorFloor, 0x0400u );
+	CHECK_EQ( f.wb.m_MirrorSpan, 0x0400u );
+
+	f.wb.setOptMode( SCPU_OPT_VICBANK0 );
+	f.wb.setExcludeZeroPageStack( true );
+	CHECK_EQ( f.wb.m_MirrorFloor, 0x0200u );
+	CHECK_EQ( f.wb.m_MirrorSpan, 0x3E00u );
+
+	f.wb.setOptMode( SCPU_OPT_FULL );
+	CHECK_EQ( f.wb.m_MirrorSpan, 0u );
+
+	f.wb.setOptMode( SCPU_OPT_NONE );
+	CHECK_EQ( f.wb.m_MirrorFloor, 0u );
+	CHECK_EQ( f.wb.m_MirrorSpan, 0x10000u );
+}
+
+// The 3D Pool failure staged through the TOP of the window: deliver a byte,
+// move the shadow while the address is above the range (so the sink never
+// sees it), then rewrite the value real DRAM still holds once the range
+// covers it again. It must be delivered, not eliminated.
+TEST( mirror_span_change_rearms_elimination_above_the_old_ceiling )
+{
+	WBFixture f;
+	f.wb.setOptMode( SCPU_OPT_NONE );
+	f.poke( 0x9000, 0x5A );
+	f.wb.flush();
+	CHECK_EQ( f.bus.m_Memory[ 0x9000 ], (u8)0x5A );
+
+	f.wb.setOptMode( SCPU_OPT_BASIC );		// $9000 is above the window
+	f.ram[ 0x9000 ] = 0x11;
+
+	f.wb.setOptMode( SCPU_OPT_NONE );
+	f.poke( 0x9000, 0x11 );
+	f.wb.flush();
+	CHECK_EQ( f.bus.m_Memory[ 0x9000 ], (u8)0x11 );
+
+	// And between two ranged modes, where neither bound is an extreme.
+	f.wb.setOptMode( SCPU_OPT_VICBANK0 );
+	f.ram[ 0x9000 ] = 0x33;
+	f.wb.setOptMode( SCPU_OPT_VICBANK2 );
+	f.poke( 0x9000, 0x33 );
+	f.wb.flush();
+	CHECK_EQ( f.bus.m_Memory[ 0x9000 ], (u8)0x33 );
 }
 
 // --- K510: beam-ahead delivery of active matrix/bitmap rows -----------------
@@ -1310,4 +1370,115 @@ TEST( writebuf_k510_no_progress_cache_is_keyed_on_the_ahead_row )
 	f.wb.flushUpToPolicy( 64, false, 0x0400, 0xFFFFFFFF, true, 0 );
 	CHECK_EQ( f.bus.m_Memory[ 0x0400 + 3 * 40 ], 0x11 );
 	CHECK_EQ( f.wb.pending(), 0u );
+}
+
+// K552 (CODEX K551 review): a changed sprite pointer goes straight to the bus,
+// ahead of the queue. The shape it selects must get there first.
+namespace {
+struct SpritePointerMachine
+{
+	CHostBus     *bus;
+	CC64Memory   *mem;
+	CWriteBuffer *wb;
+	SpritePointerMachine()
+		: bus( new CHostBus ), mem( new CC64Memory ), wb( new CWriteBuffer )
+	{
+		mem->attachBus( bus ); mem->reset();
+		wb->attach( bus, mem->m_RAM );
+		mem->setMirrorSink( wb );
+		wb->attachDisplayTranslation( mem );
+		mem->write8( 0xDD02, 0x3F ); mem->write8( 0xDD00, 3 );
+		mem->write8( 0xD018, 0x14 ); mem->write8( 0xD015, 1 );
+		mem->write8( 0x07F8, 0x80 );
+		for ( u32 i = 0; i < 63; i++ )
+		{
+			mem->write8( (u16)( 0x2000 + i ), 0x3C );
+			mem->write8( (u16)( 0x2040 + i ), 0x11 );
+		}
+		wb->flush();
+	}
+	~SpritePointerMachine() { delete wb; delete mem; delete bus; }
+};
+}
+
+TEST( sprite_pointer_flip_waits_for_its_queued_shape )
+{
+	SpritePointerMachine f;
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x80 );
+	for ( u32 i = 0; i < 63; i++ )
+		f.mem->write8( (u16)( 0x2040 + i ), 0xA5 );
+	f.mem->write8( 0x3000, 0x77 );
+
+	// The write itself costs the bus nothing: no burst at the flip.
+	f.bus->m_LogEnabled = true; f.bus->clearLog();
+	f.mem->write8( 0x07F8, 0x81 );
+	CHECK_EQ( f.bus->m_LogCount, 0u );
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x80 );
+	CHECK_EQ( f.wb->heldPointers(), 1u );
+
+	// Small installments, as the border drain makes them. At no point may the
+	// physical pointer select the new block while any of it is still old.
+	bool overtook = false;
+	for ( u32 step = 0; step < 64 && f.bus->m_Memory[ 0x07F8 ] != 0x81; step++ )
+	{
+		f.wb->flushUpTo( 11 );
+		u32 stale = 0;
+		for ( u32 i = 0; i < 63; i++ )
+			if ( f.bus->m_Memory[ 0x2040 + i ] != 0xA5 ) stale++;
+		if ( f.bus->m_Memory[ 0x07F8 ] == 0x81 && stale ) overtook = true;
+	}
+	CHECK( !overtook );
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x81 );
+	CHECK_EQ( f.bus->m_Memory[ 0x2040 ], 0xA5 );
+	CHECK_EQ( f.wb->heldPointers(), 0u );
+
+	f.wb->flush();
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x81 );
+	CHECK_EQ( f.bus->m_Memory[ 0x3000 ], 0x77 );
+	CHECK_EQ( f.wb->pending(), 0u );
+}
+
+// The screen-matrix priority path covers the pointer row; it must not carry
+// the pointer out ahead of the shape either.
+TEST( sprite_pointer_held_for_its_shape_survives_the_matrix_priority_path )
+{
+	SpritePointerMachine f;
+	for ( u32 i = 0; i < 63; i++ )
+		f.mem->write8( (u16)( 0x2040 + i ), 0xA5 );
+	f.mem->write8( 0x07F8, 0x81 );
+	bool overtook = false;
+	for ( u32 step = 0; step < 64 && f.bus->m_Memory[ 0x07F8 ] != 0x81; step++ )
+	{
+		f.wb->flushRangeUpTo( 0x0400, 1024, 11 );
+		u32 stale = 0;
+		for ( u32 i = 0; i < 63; i++ )
+			if ( f.bus->m_Memory[ 0x2040 + i ] != 0xA5 ) stale++;
+		if ( f.bus->m_Memory[ 0x07F8 ] == 0x81 && stale ) overtook = true;
+	}
+	CHECK( !overtook );
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x81 );
+}
+
+// A pointer that moves on to a settled shape stops waiting and goes at once.
+TEST( sprite_pointer_rewritten_to_a_settled_shape_is_released )
+{
+	SpritePointerMachine f;
+	for ( u32 i = 0; i < 63; i++ )
+		f.mem->write8( (u16)( 0x2040 + i ), 0xA5 );
+	f.mem->write8( 0x07F8, 0x81 );
+	CHECK_EQ( f.wb->heldPointers(), 1u );
+	f.mem->write8( 0x07F8, 0x82 );
+	CHECK_EQ( f.wb->heldPointers(), 0u );
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x82 );
+	f.wb->flush();
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x82 );
+}
+
+TEST( sprite_pointer_flip_to_a_settled_shape_costs_one_bus_write )
+{
+	SpritePointerMachine f;
+	f.bus->m_LogEnabled = true; f.bus->clearLog();
+	f.mem->write8( 0x07F8, 0x81 );
+	CHECK_EQ( f.bus->m_Memory[ 0x07F8 ], 0x81 );
+	CHECK_EQ( f.bus->m_LogCount, 1u );
 }

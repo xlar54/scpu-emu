@@ -339,6 +339,12 @@ private:
 	// underlying members (m_Stopped, m_Waiting, m_NMIPending) stay
 	// authoritative; this byte is derived state, rebuilt by rebuildPending().
 	u8       m_Pending;
+	// K553: what is left of the instruction's operand window once the fast
+	// switch has declined the opcode, for the generic path's fetch8(). Set at
+	// the generic entry, cleared at the generic epilogue; zero everywhere
+	// else, so a fetch8() outside an instruction body never sees a window.
+	const u8 *m_IP = nullptr;
+	u8        m_IPLeft = 0;
 	u8       m_IPrev = 0;		// K543: I before the instruction that changed it
 	inline void noteIChange( u8 oldI )
 	{
@@ -358,6 +364,8 @@ private:
 		                | W65_PEND_SAMPLE );
 	}
 	u32 stepInner();
+	u32 stepBatch( u32 n );		// K553: see stepBody
+	__attribute__((always_inline)) inline u32 stepBody();
 
 	// Set during address calculation and branching, consumed by w65c816Cycles().
 	bool m_PageCross;

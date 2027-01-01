@@ -1583,6 +1583,15 @@ TEST( w65c816_fast_path_matches_generic_path_native_and_emulation )
 		{0x20,3},{0x60,1},{0xA6,2},{0xA4,2},{0x86,2},{0x84,2},{0xAA,1},{0xA8,1},
 		{0x8A,1},{0x98,1},{0xB1,2},{0x91,2},{0x9D,3},{0x99,3},{0xAF,4},{0xBF,4},
 		{0x8F,4},{0x9F,4},{0x18,1},{0x38,1},
+		// K553
+		{0xEA,1},{0x69,2},{0xE9,2},{0x65,2},{0xE5,2},{0x6D,3},{0xED,3},{0xC5,2},
+		{0xCD,3},{0xE0,2},{0xC0,2},{0x0A,1},{0x4A,1},{0x2A,1},{0x6A,1},{0xE6,2},
+		{0xC6,2},{0x06,2},{0x46,2},{0x26,2},{0x66,2},{0xEE,3},{0xCE,3},{0x0E,3},
+		{0x4E,3},{0x2E,3},{0x6E,3},{0x48,1},{0x68,1},
+		// K554 (the 16-bit accumulator block adds these two)
+		{0x1A,1},{0x3A,1},
+		// K557
+		{0xB2,2},{0x92,2},
 	};
 	const u32 nOps = sizeof( ops ) / sizeof( ops[ 0 ] );
 
@@ -1597,15 +1606,16 @@ TEST( w65c816_fast_path_matches_generic_path_native_and_emulation )
 	};
 
 	u32 mismatches = 0;
-	for ( u32 mode = 0; mode < 2; mode++ )		// 0 = native 8/8, 1 = emulation
+	// 0 = native 8/8, 1 = emulation, K554: 2 = native m16 x8, 3 = native m16 x16
+	for ( u32 mode = 0; mode < 4; mode++ )
 	for ( u32 o = 0; o < nOps; o++ )
 	for ( u32 trial = 0; trial < 400; trial++ )
 	{
 		K525Regs in;
 		in.e   = ( mode == 1 );
 		in.c   = (u16)rnd();
-		in.x   = (u16)( rnd() & 0xFF );
-		in.y   = (u16)( rnd() & 0xFF );
+		in.x   = (u16)( rnd() & ( mode == 3 ? 0xFFFF : 0xFF ) );
+		in.y   = (u16)( rnd() & ( mode == 3 ? 0xFFFF : 0xFF ) );
 		in.s   = in.e ? (u16)( 0x0100 | ( rnd() & 0xFF ) ) : (u16)rnd();
 		in.d   = ( rnd() & 1 ) ? (u16)( rnd() & 0xFF00 ) : (u16)rnd();
 		// Keep the instruction clear of the bank edge: PC wrap inside an
@@ -1614,6 +1624,8 @@ TEST( w65c816_fast_path_matches_generic_path_native_and_emulation )
 		in.pbr = (u8)rnd();
 		in.dbr = (u8)rnd();
 		in.p   = (u8)( rnd() | W65_M | W65_X );
+		if ( mode >= 2 ) in.p = (u8)( in.p & ~W65_M );
+		if ( mode == 3 ) in.p = (u8)( in.p & ~W65_X );
 		in.cycles = 0; in.ticks = 0;
 
 		const u32 at = ( (u32)in.pbr << 16 ) | in.pc;
@@ -1630,7 +1642,9 @@ TEST( w65c816_fast_path_matches_generic_path_native_and_emulation )
 
 		for ( u32 pass = 0; pass < 2; pass++ )
 		{
-			for ( u32 i = 0; i < ops[ o ][ 1 ]; i++ ) s_Mem[ at + i ] = code[ i ];
+			// A 16-bit immediate is one byte longer than the table says.
+			const u32 len = ops[ o ][ 1 ] + ( mode >= 2 && ops[ o ][ 1 ] < 4 ? 1 : 0 );
+			for ( u32 i = 0; i < len; i++ ) s_Mem[ at + i ] = code[ i ];
 			k525Load( f, in );
 			CW65C816::s_NoFastPath = ( pass == 1 );
 			const u64 before = f.cpu.cycles();

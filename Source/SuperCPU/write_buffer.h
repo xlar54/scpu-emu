@@ -123,6 +123,7 @@ public:
 	{
 		return m_DeliveryEnabled && shouldMirror( addr );
 	}
+	bool mirrorsAddress( u16 addr ) const override { return shouldMirror( addr ); }	// K553
 	void onUnmirroredShadowWrite( u16 addr ) override
 	{
 		m_Synced[ addr >> 6 ] &= ~( 1ULL << ( addr & 63 ) );
@@ -242,6 +243,39 @@ public:
 		m_Bus->writeBurst( m_Burst, 1 );
 		return 1;
 	}
+	// K552: a changed sprite pointer whose shape block still has queued bytes.
+	// The pointer is held back; every hidden-window installment (and the
+	// in-picture priority one) first drains the oldest held block through the
+	// ordinary queue, and publishes its pointer once the block is clean. See
+	// noteSpritePointerWrite() for why this is not a burst at the write.
+	bool deferPointerForShape( u16 ptrAddr, u32 blockBase ) override
+	{
+		// A pointer that moves on releases whatever it was waiting for.
+		for ( u32 i = 0; i < m_HeldPtrCount; i++ )
+			if ( m_HeldPtr[ i ].ptr == ptrAddr )
+			{
+				for ( u32 k = i + 1; k < m_HeldPtrCount; k++ )
+					m_HeldPtr[ k - 1 ] = m_HeldPtr[ k ];
+				m_HeldPtrCount--;
+				break;
+			}
+		if ( blockBase >= 0x10000 || !m_DeliveryEnabled
+		     || !hasPendingInRange( blockBase, 64, false )
+		     || m_HeldPtrCount >= 8 )
+			return false;
+		m_HeldPtr[ m_HeldPtrCount ].ptr = ptrAddr;
+		m_HeldPtr[ m_HeldPtrCount ].block = blockBase;
+		m_HeldPtrCount++;
+		m_PtrHeld++;
+		return true;
+	}
+	u32 heldPointers() const { return m_HeldPtrCount; }
+	u64 m_PtrHeld = 0, m_PtrShapeBytes = 0;	// K552 statistics
+	struct HeldPtr { u16 ptr; u32 block; };
+	HeldPtr m_HeldPtr[ 8 ];
+	u32 m_HeldPtrCount = 0;
+	// True when the installment was spent on a held block.
+	bool serviceHeldPointers( u32 maxBytes );
 	bool hasPendingInRange( u32 base, u32 len,
 	                       bool includeMapRefresh = true ) const;
 	bool hasDeferredMapRefresh() const { return pendingMapRefreshBytes() != 0; }
@@ -334,7 +368,7 @@ public:
 	u64 m_DisplayScrubMismatches[ 2 ];
 	u64 m_WritesSkipped;	// writes the policy discarded
 	u64 m_WritesCoalesced;	// accepted writes that hit an already-dirty address
-	u64 m_BytesFlushed;		// bytes actually sent over the bus
+	// m_BytesFlushed (bytes actually sent over the bus) lives in IMirrorSink.
 	u64 m_Flushes;
 	u64 m_PolicyEntriesExamined;	// FIFO entries inspected by display policy
 	u64 m_PolicyZeroProgressScans;	// complete policy scans that sent nothing

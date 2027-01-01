@@ -445,7 +445,13 @@ const bool CW65C816::s_PreciseForm[ 512 ] = {
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 };
 
-u32 CW65C816::stepInner()
+// K553: the instruction body is ONE always-inline function instantiated ONCE,
+// inside stepBatch's loop. As a standalone function it saved and restored
+// twelve callee-saved registers around every emulated instruction -- 6 stp,
+// 6 ldp, a bl and a ret, measured in the K552 object at stepInner+0x00..0x1c
+// and every exit -- about a quarter of what a two-cycle instruction costs.
+// Inside the loop that frame is paid once per batch of eight.
+__attribute__((always_inline)) inline u32 CW65C816::stepBody()
 {
 	// The opcode fetch itself is cycle 1. Exact access sequencing is enabled
 	// only after that fetch identifies a supported bus-only form.
@@ -584,6 +590,8 @@ u32 CW65C816::stepInner()
 	// three lines below. The window never serves a $Dxxx address.
 	const u8 *ip = m_FastBus
 	    ? m_FastBus->readWindow( ( (u32)m_PBR << 16 ) | m_PC, 4 ) : nullptr;
+	// K556 (CODEX): formed only from a real pointer; nullptr + 4 is undefined.
+	const u8 * const ipEnd = ip ? ip + 4 : nullptr;
 	u8 opcode;
 	if ( ip )
 	{
@@ -800,19 +808,40 @@ u32 CW65C816::stepInner()
 		case 0x98: setA( (u8)m_Y ); znE( (u8)m_Y ); return emuDoneE( 2 );	// TYA
 		case 0xB1:	// LDA (dp),Y
 		case 0x91:	// STA (dp),Y -- eaIndirectY + readDPPointer, E-mode wrap rule
+		case 0xB2:	// LDA (dp)    K557: the same pointer read with no index;
+		case 0x92:	// STA (dp)    measured 1.14x / 1.12x real on the generic path
 		{
 			const u32 ptr = (u32)( (u16)( f8W( ip ) + m_D ) );
-			const u8 plo = rd8E( ptr );
 			const u16 hiAddr = ( !m_E || ( m_D & 0xFF ) ) ? (u16)( ptr + 1 )
 			                 : (u16)( ( m_D & 0xFF00 ) | ( ( ptr + 1 ) & 0xFF ) );
-			const u16 target = (u16)( plo | ( (u16)rd8E( hiAddr ) << 8 ) );
-			const u16 y = (u8)m_Y;
+			// K555: both pointer bytes through ONE window when they are
+			// adjacent ordinary RAM -- the same rule and the same bytes as two
+			// rd8E calls, which re-derive the read gate (~25 ARM instructions)
+			// each. Measured on the card: LDA (ZP),Y was 1.13x a real
+			// SuperCPU. These opcodes are never precise-timeline forms, so
+			// rd8E's hook has nothing to do here either way.
+			const u8 *pw = ( m_FastBus && hiAddr == (u16)( ptr + 1 ) && hiAddr != 0 )
+			             ? m_FastBus->readWindow( ptr, 2 ) : nullptr;
+			u8 plo, phi;
+			if ( pw )
+			{
+				m_FastBus->noteWindowRead(); m_FastBus->noteWindowRead();
+				plo = pw[ 0 ]; phi = pw[ 1 ];
+			}
+			else
+			{
+				plo = rd8E( ptr );
+				phi = rd8E( hiAddr );
+			}
+			const u16 target = (u16)( plo | ( (u16)phi << 8 ) );
+			const bool indexed = ( opcode & 1 ) != 0;		// $B1/$91 against $B2/$92
+			const u16 y = indexed ? (u8)m_Y : 0;
 			const u32 ea = ( ( ( (u32)m_DBR << 16 ) | target ) + y ) & SCPU_ADDR_MASK;
 			const u32 dl = ( m_D & 0xFF ) != 0;
-			if ( opcode == 0x91 )
+			if ( !( opcode & 0x20 ) )						// the two stores
 			{
 				wr8E( ea, getA() );
-				return emuDoneE( 6 + dl );
+				return emuDoneE( 5 + indexed + dl );
 			}
 			const bool crossed = ( ( target ^ (u16)( target + y ) ) & 0xFF00 ) != 0;
 			const u8 n = rd8E( ea ); setA( n ); znE( n );
@@ -846,6 +875,115 @@ u32 CW65C816::stepInner()
 			wr8E( ea, getA() );
 			return emuDoneE( 5 );
 		}
+		// --- K553 ----------------------------------------------------------
+		// Measured against a real SuperCPU with Tools/bench/scpubench2: the
+		// generic path could not keep pace on these (INC dp took 1.47x real
+		// time, ADC # 1.58x). Each body is the generic case with the operand
+		// bytes through the window; the arithmetic and the read-modify-write
+		// tail CALL the generic helpers (opADC, opSBC, rmwWrite), so decimal
+		// mode, the E-mode dummy write and the placed-VIC special case are
+		// the same code, not a copy of it.
+		#define W65F_DL          ( ( m_D & 0xFF ) != 0 )
+		#define W65F_DP()        ( (u32)( (u16)( f8W( ip ) + m_D ) ) )
+		#define W65F_ABS( ea )   const u8 lo = f8W( ip ); const u8 hi = f8W( ip ); \
+		                         const u32 ea = ( (u32)m_DBR << 16 ) | lo | ( (u16)hi << 8 )
+		case 0xEA: return emuDoneE( 2 );	// NOP
+		// K555: binary add inline. opADC/opSBC are out of line with the width
+		// and decimal selection inside; binary mode is one add, and SBC is the
+		// same add of the complement (opSBC's own formulation). Decimal mode
+		// still goes through them. C is bit 0 and V is bit 6, so both come
+		// straight out of the sum by shifting.
+		#define W65F_ADD8( val, inv )                                            \
+		{                                                                        \
+			const u8 q = ( val );                                                \
+			if ( __builtin_expect( ( m_P & W65_D ) != 0, 0 ) )                   \
+			{ if ( inv ) opSBC( q ); else opADC( q ); }                          \
+			else                                                                 \
+			{                                                                    \
+				const u32 aa = getA();                                           \
+				const u32 qq = (u8)( ( inv ) ? ~q : q );                         \
+				const u32 r  = aa + qq + ( m_P & W65_C );                        \
+				m_P = (u8)( ( m_P & (u8)~( W65_C | W65_V | W65_Z | W65_N ) )     \
+				          | ( r >> 8 )                                           \
+				          | ( ( ( ~( aa ^ qq ) & ( aa ^ r ) ) & 0x80 ) >> 1 )    \
+				          | ( ( r & 0xFF ) == 0 ? W65_Z : 0 ) | ( r & 0x80 ) );  \
+				setA( (u8)r );                                                   \
+			}                                                                    \
+		}
+		case 0x69: W65F_ADD8( f8W( ip ), 0 ); return emuDoneE( 2 );	// ADC #
+		case 0xE9: W65F_ADD8( f8W( ip ), 1 ); return emuDoneE( 2 );	// SBC #
+		case 0x65: { const u32 a = W65F_DP(); W65F_ADD8( rd8E( a ), 0 ); return emuDoneE( 3 + W65F_DL ); }
+		case 0xE5: { const u32 a = W65F_DP(); W65F_ADD8( rd8E( a ), 1 ); return emuDoneE( 3 + W65F_DL ); }
+		case 0x6D: { W65F_ABS( a ); W65F_ADD8( rd8E( a ), 0 ); return emuDoneE( 4 ); }
+		case 0xED: { W65F_ABS( a ); W65F_ADD8( rd8E( a ), 1 ); return emuDoneE( 4 ); }
+		#undef W65F_ADD8
+		case 0xC5:	// CMP dp
+		case 0xCD:	// CMP abs
+		{
+			u32 ea; u32 cyc;
+			if ( opcode == 0xC5 ) { ea = W65F_DP(); cyc = 3 + W65F_DL; }
+			else                  { W65F_ABS( a ); ea = a; cyc = 4; }
+			const u8 n = rd8E( ea ); const u8 a8 = getA();
+			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( a8 >= n ? W65_C : 0 ) );
+			znE( (u8)( a8 - n ) );
+			return emuDoneE( cyc );
+		}
+		case 0xE0:	// CPX #
+		case 0xC0:	// CPY #
+		{
+			const u8 n = f8W( ip ); const u8 r = (u8)( opcode == 0xE0 ? m_X : m_Y );
+			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( r >= n ? W65_C : 0 ) );
+			znE( (u8)( r - n ) );
+			return emuDoneE( 2 );
+		}
+		case 0x0A: { const u8 a8 = getA(); const u8 n = (u8)( a8 << 1 );	// ASL A
+			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( a8 >> 7 ) ); setA( n ); znE( n ); return emuDoneE( 2 ); }
+		case 0x4A: { const u8 a8 = getA(); const u8 n = (u8)( a8 >> 1 );	// LSR A
+			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( a8 & 1 ) ); setA( n ); znE( n ); return emuDoneE( 2 ); }
+		case 0x2A: { const u8 a8 = getA(); const u8 n = (u8)( ( a8 << 1 ) | ( m_P & W65_C ) );	// ROL A
+			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( a8 >> 7 ) ); setA( n ); znE( n ); return emuDoneE( 2 ); }
+		case 0x6A: { const u8 a8 = getA(); const u8 n = (u8)( ( a8 >> 1 ) | ( ( m_P & W65_C ) << 7 ) );	// ROR A
+			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( a8 & 1 ) ); setA( n ); znE( n ); return emuDoneE( 2 ); }
+		case 0xE6: case 0xC6:	// INC dp, DEC dp
+		case 0x06: case 0x46: case 0x26: case 0x66:	// ASL, LSR, ROL, ROR dp
+		case 0xEE: case 0xCE:	// INC abs, DEC abs
+		case 0x0E: case 0x4E: case 0x2E: case 0x6E:	// ASL, LSR, ROL, ROR abs
+		{
+			u32 ea; u32 cyc;
+			if ( ( opcode & 0x0F ) == 0x06 ) { ea = W65F_DP(); cyc = 5 + W65F_DL; }
+			else                             { W65F_ABS( a ); ea = a; cyc = 6; }
+			const u8 n = rd8E( ea );
+			u8 t;
+			switch ( opcode >> 4 )
+			{
+			case 0xE: t = (u8)( n + 1 ); break;
+			case 0xC: t = (u8)( n - 1 ); break;
+			case 0x0: t = (u8)( n << 1 );
+			          m_P = (u8)( ( m_P & (u8)~W65_C ) | ( n >> 7 ) ); break;
+			case 0x4: t = (u8)( n >> 1 );
+			          m_P = (u8)( ( m_P & (u8)~W65_C ) | ( n & 1 ) ); break;
+			case 0x2: t = (u8)( ( n << 1 ) | ( m_P & W65_C ) );
+			          m_P = (u8)( ( m_P & (u8)~W65_C ) | ( n >> 7 ) ); break;
+			default:  t = (u8)( ( n >> 1 ) | ( ( m_P & W65_C ) << 7 ) );
+			          m_P = (u8)( ( m_P & (u8)~W65_C ) | ( n & 1 ) ); break;
+			}
+			rmwWrite( ea, n, t );
+			znE( t );
+			return emuDoneE( cyc );
+		}
+		case 0x48:	// PHA -- push8: page-1 wrap in emulation mode only
+			wr8E( m_S, getA() );
+			m_S = m_E ? (u16)( 0x0100 | ( ( m_S - 1 ) & 0xFF ) ) : (u16)( m_S - 1 );
+			return emuDoneE( 3 );
+		case 0x68:	// PLA -- pull8
+		{
+			m_S = m_E ? (u16)( 0x0100 | ( ( m_S + 1 ) & 0xFF ) ) : (u16)( m_S + 1 );
+			const u8 n = rd8E( m_S ); setA( n ); znE( n );
+			return emuDoneE( 4 );
+		}
+		#undef W65F_DL
+		#undef W65F_DP
+		#undef W65F_ABS
 		case 0x18: m_P = (u8)( m_P & ~W65_C ); return emuDoneE( 2 );	// CLC
 		case 0x38: m_P |= W65_C;               return emuDoneE( 2 );	// SEC
 		default: break;	// fall to the generic switch, opcode in hand
@@ -854,12 +992,142 @@ u32 CW65C816::stepInner()
 		if ( !m_E ) m_NativeInstructions--;
 #endif
 	}
+	// K554: NATIVE MODE WITH A 16-BIT ACCUMULATOR. Measured on the card against
+	// a real SuperCPU (SCPUBENCH2, K553): 16B LDA ABS 1.06x, 16B ADC # 1.42x,
+	// 16B STA ABS 1.96x, where the 8-bit forms of the same instructions were at
+	// 1.00-1.19x -- every one of these went through the generic switch, its
+	// width tests and its table epilogue. Same rules as the block above: fetch
+	// before access, low byte before high, and the differential suite steps
+	// each case against the generic path in both index widths. m=0 implies
+	// native mode, so there is no page-1 stack and no branch page-cross cycle.
+	// Index-register cases test x at the case; XH/YH are zero whenever x=1.
+#ifdef SCPU_HOST_BUILD
+	else if ( !( m_CycKey & 1 ) && !s_NoFastPath )
+#else
+	else if ( !( m_CycKey & 1 ) )
+#endif
+	{
+#ifdef SCPU_HOST_BUILD
+		m_NativeInstructions++;
+#endif
+		#define W65N_DL        ( ( m_D & 0xFF ) != 0 )
+		#define W65N_IMM( n )  const u8 n##L = f8W( ip ); const u8 n##H = f8W( ip ); \
+		                       const u16 n = (u16)( n##L | ( (u16)n##H << 8 ) )
+		#define W65N_ZN( v )   m_P = (u8)( ( m_P & (u8)~( W65_Z | W65_N ) )          \
+		                                 | ( (u16)( v ) == 0 ? W65_Z : 0 )           \
+		                                 | ( ( (u16)( v ) >> 8 ) & 0x80 ) )
+		// dp operand: the second byte wraps inside bank 0 (m_EABank0 rule).
+		#define W65N_RDDP( n ) const u32 ea = (u32)( (u16)( f8W( ip ) + m_D ) );     \
+		                       const u8 n##L = rd8E( ea );                           \
+		                       const u8 n##H = rd8E( (u32)( (u16)( ea + 1 ) ) );     \
+		                       const u16 n = (u16)( n##L | ( (u16)n##H << 8 ) )
+		// abs operand: the second byte carries into the next bank.
+		#define W65N_RDABS( n ) W65N_IMM( op );                                      \
+		                       const u32 ea = ( (u32)m_DBR << 16 ) | op;             \
+		                       const u8 n##L = rd8E( ea );                           \
+		                       const u8 n##H = rd8E( ea + 1 );                       \
+		                       const u16 n = (u16)( n##L | ( (u16)n##H << 8 ) )
+		switch ( opcode )
+		{
+		case 0xA9: { W65N_IMM( n );   m_C = n; W65N_ZN( n ); return emuDoneE( 3 ); }			// LDA #
+		case 0xA5: { W65N_RDDP( n );  m_C = n; W65N_ZN( n ); return emuDoneE( 4 + W65N_DL ); }	// LDA dp
+		case 0xAD: { W65N_RDABS( n ); m_C = n; W65N_ZN( n ); return emuDoneE( 5 ); }			// LDA abs
+		case 0x85:	// STA dp
+		{
+			const u32 ea = (u32)( (u16)( f8W( ip ) + m_D ) );
+			wr8E( ea, (u8)m_C );
+			wr8E( (u32)( (u16)( ea + 1 ) ), (u8)( m_C >> 8 ) );
+			return emuDoneE( 4 + W65N_DL );
+		}
+		case 0x8D:	// STA abs
+		{
+			W65N_IMM( op );
+			const u32 ea = ( (u32)m_DBR << 16 ) | op;
+			wr8E( ea, (u8)m_C );
+			wr8E( ea + 1, (u8)( m_C >> 8 ) );
+			return emuDoneE( 5 );
+		}
+		// K555: the 16-bit twin of W65F_ADD8 above.
+		#define W65N_ADD16( q, inv )                                             \
+		{                                                                        \
+			if ( __builtin_expect( ( m_P & W65_D ) != 0, 0 ) )                   \
+			{ if ( inv ) opSBC( q ); else opADC( q ); }                          \
+			else                                                                 \
+			{                                                                    \
+				const u32 aa = m_C;                                              \
+				const u32 qq = (u16)( ( inv ) ? ~q : q );                        \
+				const u32 r  = aa + qq + ( m_P & W65_C );                        \
+				m_P = (u8)( ( m_P & (u8)~( W65_C | W65_V | W65_Z | W65_N ) )     \
+				          | ( r >> 16 )                                          \
+				          | ( ( ( ~( aa ^ qq ) & ( aa ^ r ) ) & 0x8000 ) >> 9 )  \
+				          | ( ( r & 0xFFFF ) == 0 ? W65_Z : 0 )                  \
+				          | ( ( r >> 8 ) & 0x80 ) );                             \
+				m_C = (u16)r;                                                    \
+			}                                                                    \
+		}
+		case 0x69: { W65N_IMM( n );   W65N_ADD16( n, 0 ); return emuDoneE( 3 ); }
+		case 0xE9: { W65N_IMM( n );   W65N_ADD16( n, 1 ); return emuDoneE( 3 ); }
+		case 0x65: { W65N_RDDP( n );  W65N_ADD16( n, 0 ); return emuDoneE( 4 + W65N_DL ); }
+		case 0xE5: { W65N_RDDP( n );  W65N_ADD16( n, 1 ); return emuDoneE( 4 + W65N_DL ); }
+		case 0x6D: { W65N_RDABS( n ); W65N_ADD16( n, 0 ); return emuDoneE( 5 ); }
+		case 0xED: { W65N_RDABS( n ); W65N_ADD16( n, 1 ); return emuDoneE( 5 ); }
+		#undef W65N_ADD16
+		case 0xC9:	// CMP #
+		{
+			W65N_IMM( n );
+			m_P = (u8)( ( m_P & (u8)~W65_C ) | ( m_C >= n ? W65_C : 0 ) );
+			W65N_ZN( m_C - n );
+			return emuDoneE( 3 );
+		}
+		case 0x1A: m_C = (u16)( m_C + 1 ); W65N_ZN( m_C ); return emuDoneE( 2 );	// INC A
+		case 0x3A: m_C = (u16)( m_C - 1 ); W65N_ZN( m_C ); return emuDoneE( 2 );	// DEC A
+		case 0xE8: case 0xCA: case 0xC8: case 0x88:	// INX DEX INY DEY
+		{
+			u16 &reg = ( opcode == 0xE8 || opcode == 0xCA ) ? m_X : m_Y;
+			const u16 d = ( opcode == 0xE8 || opcode == 0xC8 ) ? 1 : 0xFFFF;
+			if ( m_CycKey & 2 ) { reg = (u8)( reg + d ); znE( (u8)reg ); }
+			else                { reg = (u16)( reg + d ); W65N_ZN( reg ); }
+			return emuDoneE( 2 );
+		}
+		case 0xA2: case 0xA0:	// LDX # / LDY #
+		{
+			u16 &reg = ( opcode == 0xA2 ) ? m_X : m_Y;
+			if ( m_CycKey & 2 ) { reg = f8W( ip ); znE( (u8)reg ); return emuDoneE( 2 ); }
+			W65N_IMM( n ); reg = n; W65N_ZN( n );
+			return emuDoneE( 3 );
+		}
+		case 0x10: case 0x30: case 0x90: case 0xB0: case 0xD0: case 0xF0:
+		{
+			static const u8 flagSelN[ 4 ] = { W65_N, W65_V, W65_C, W65_Z };
+			const s8 disp = (s8)f8W( ip );
+			const bool cond = ( ( m_P & flagSelN[ opcode >> 6 ] ) != 0 )
+			               == ( ( opcode & 0x20 ) != 0 );
+			if ( cond ) m_PC = (u16)( m_PC + disp );
+			return emuDoneE( 2 + cond );
+		}
+		case 0x18: m_P = (u8)( m_P & ~W65_C ); return emuDoneE( 2 );	// CLC
+		case 0x38: m_P |= W65_C;               return emuDoneE( 2 );	// SEC
+		case 0xEA: return emuDoneE( 2 );								// NOP
+		default: break;
+		}
+		#undef W65N_DL
+		#undef W65N_IMM
+		#undef W65N_ZN
+		#undef W65N_RDDP
+		#undef W65N_RDABS
+#ifdef SCPU_HOST_BUILD
+		m_NativeInstructions--;
+#endif
+	}
 
 	// Only the generic path consumes these scratch fields. Fast E-mode opcodes
 	// use locals and avoid three stores plus the generic cycle epilogue.
 	m_PageCross = false;
 	m_BranchTaken = false;
 	m_EABank0 = false;
+	// K553: hand the rest of the operand window to fetch8().
+	m_IP = ip;
+	m_IPLeft = ip ? (u8)( ipEnd - ip ) : 0;
 
 	// Captured before dispatch: REP, SEP, PLP, RTI and XCE change the register
 	// widths mid-instruction, but their own cycle counts are the ones for the
@@ -1456,8 +1724,31 @@ u32 CW65C816::stepInner()
 		}
 		if ( ( enc & W65CL_PE ) && m_PageCross ) used++;
 	}
+	m_IPLeft = 0;
 	m_Cycles += used;
 	return used;
+}
+
+// Up to n instructions back to back, stopping early exactly where run()'s old
+// per-instruction loop did: a run break, STP, or the bus asking for
+// per-instruction ticks (which is also what catches the arming write itself).
+u32 CW65C816::stepBatch( u32 n )
+{
+	u32 used;
+	do
+	{
+		used = stepBody();
+		if ( m_RunBreak || m_Stopped )
+			break;
+		if ( busFineTicks() )
+			break;
+	} while ( --n );
+	return used;
+}
+
+u32 CW65C816::stepInner()
+{
+	return stepBatch( 1 );
 }
 
 u64 CW65C816::run( u64 nCycles )
@@ -1502,20 +1793,13 @@ u64 CW65C816::run( u64 nCycles )
 		noteProgressSample();
 		if ( nCycles - ( m_Cycles - start ) > 80 )
 		{
-			for ( u32 i = 0; i < 8; i++ )
-			{
-				stepInner();
-				if ( m_RunBreak || m_Stopped )
-					break;
-				// Serial-bus edge pacing needs per-instruction ticks, and
-				// this check is also what catches the arming write itself.
-				if ( busFineTicks() )
-					break;
-			}
+			// Serial-bus edge pacing needs per-instruction ticks; stepBatch
+			// stops after the instruction that arms them.
+			stepBatch( 8 );
 		}
 		else
 		{
-			stepInner();
+			stepBatch( 1 );
 		}
 
 		settleBusThrough( m_Cycles );

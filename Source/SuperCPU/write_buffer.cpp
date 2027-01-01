@@ -71,7 +71,7 @@ CWriteBuffer::CWriteBuffer()
 	  m_DisplayScrubBitmapBytes( 0 ), m_DisplayScrubCharsetBytes( 0 ),
 	  m_DisplayScrubSpriteBytes( 0 ),
 	  m_WritesSkipped( 0 ), m_WritesCoalesced( 0 ),
-	  m_BytesFlushed( 0 ), m_Flushes( 0 ),
+	  m_Flushes( 0 ),
 	  m_PolicyEntriesExamined( 0 ), m_PolicyZeroProgressScans( 0 ),
 	  m_PolicyNoProgressCacheHits( 0 ),
 	  m_IOWindowSuppressed( 0 ),
@@ -321,8 +321,14 @@ void CWriteBuffer::recomputeMirrorFloor()
 		if ( m_Mode != SCPU_OPT_NONE && m_ExcludeZPStack && floor < 0x0200u )
 			floor = 0x0200u;
 	}
-	if ( floor == previous ) return;
+	// K554: the upper side. Nothing above m_RangeHi is ever mirrored, whatever
+	// the under-I/O and relocation rules decide below it.
+	const u32 ceil = ( m_Mode == SCPU_OPT_FULL ) ? 0u : (u32)m_RangeHi + 1u;
+	const u32 span = ceil > floor ? ceil - floor : 0u;
+	if ( floor == previous && span == m_MirrorSpan ) return;
+	const u32 previousCeil = previous + m_MirrorSpan;
 	m_MirrorFloor = floor;
+	m_MirrorSpan  = span;
 
 	// SAME-VALUE ELIMINATION IS WHY THIS IS NOT JUST AN ASSIGNMENT.
 	//
@@ -344,6 +350,13 @@ void CWriteBuffer::recomputeMirrorFloor()
 	u32 upTo = previous > floor ? previous : floor;
 	if ( upTo > 0x10000u ) upTo = 0x10000u;
 	for ( u32 w = 0; w < ( upTo + 63u ) / 64u; w++ )
+		m_Synced[ w ] = 0;
+	// The same obligation above the window: a store past the ceiling moves the
+	// shadow without reaching onRamWrite()'s clear, so when the ceiling moves,
+	// everything from the lower of the two ceilings up is re-armed.
+	u32 from = previousCeil < floor + span ? previousCeil : floor + span;
+	if ( previous >= 0x10000u || floor >= 0x10000u ) from = 0;
+	for ( u32 w = from / 64u; w < 0x10000u / 64u; w++ )
 		m_Synced[ w ] = 0;
 	m_NoProgressValid = false;
 }
@@ -717,6 +730,8 @@ u32 CWriteBuffer::flushUpToPolicy( u32 maxBytes, bool deferHot,
 {
 	if ( maxBytes == 0 )
 		return pending();
+	if ( !deferHot && m_HeldPtrCount && serviceHeldPointers( maxBytes ) )
+		return pending();
 	if ( stageMapRefresh )
 		servicePendingMapRefresh( maxBytes );
 	if ( m_Count == 0 )
@@ -765,6 +780,8 @@ u32 CWriteBuffer::flushRangeUpTo( u32 base, u32 len, u32 maxBytes,
 {
 	if ( maxBytes == 0 )
 		return pending();
+	if ( m_HeldPtrCount && serviceHeldPointers( maxBytes ) )
+		return pending();
 	if ( stageMapRefresh )
 		servicePendingMapRefresh( maxBytes );
 	if ( m_Count == 0 || !hasPendingInRange( base, len, stageMapRefresh ) )
@@ -783,6 +800,37 @@ u32 CWriteBuffer::flushRangeUpTo( u32 base, u32 len, u32 maxBytes,
 	if ( sent ) m_Flushes++;
 
 	return pending();
+}
+
+// K552. One installment for the oldest held sprite pointer: drain its shape
+// block through the queue (so the caller sees progress and the bytes are not
+// sent twice), and once the block is clean put the pointer on the bus. A
+// pointer publish costs no installment -- the caller carries on with its own
+// traffic -- so the common tail of this is one bus write.
+bool CWriteBuffer::serviceHeldPointers( u32 maxBytes )
+{
+	while ( m_HeldPtrCount )
+	{
+		const HeldPtr e = m_HeldPtr[ 0 ];
+		if ( m_Count > 0 && hasPendingInRange( e.block, 64, false ) )
+		{
+			const u32 n = flushSelectedChunk( maxBytes, false, e.block, 64, true );
+			if ( n )
+			{
+				m_BytesFlushed += n;
+				m_PtrShapeBytes += n;
+				m_Flushes++;
+				return true;
+			}
+			// Undeliverable under the current policy: do not hold the pointer
+			// hostage to bytes that will never go.
+		}
+		if ( m_RAM ) deliverCell( e.ptr, m_RAM[ e.ptr ] );
+		for ( u32 k = 1; k < m_HeldPtrCount; k++ )
+			m_HeldPtr[ k - 1 ] = m_HeldPtr[ k ];
+		m_HeldPtrCount--;
+	}
+	return false;
 }
 
 void CWriteBuffer::resyncSweep( u32 maxBytes )
@@ -972,6 +1020,7 @@ void CWriteBuffer::flush()
 void CWriteBuffer::discard()
 {
 	clearDirty();
+	m_HeldPtrCount = 0;
 	// Reset clears the shadow wholesale, so "shadow == real DRAM" stops
 	// being true anywhere; elimination re-arms address by address as the
 	// new program's writes get delivered.

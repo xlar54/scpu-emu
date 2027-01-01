@@ -117,11 +117,31 @@ public:
 	// that sets them, in the style of m_WriteNotifyPages above: it removes a
 	// call, not a rule. Nothing here may encode a policy the sink does not.
 	u32 m_MirrorFloor = 0;
+	// K554: THE OTHER SIDE OF THE SAME WINDOW. m_MirrorSpan is the number of
+	// addresses from the floor up that the mode can mirror, so the inline test
+	// is one unsigned compare, (a - floor) >= span, and a store ABOVE the
+	// mirrored range skips the sink the way a store below it always has.
+	// MEASURED ON THE CARD (K553, SCPUBENCH2, BASIC optimisation: $0400-$07FF
+	// mirrored): stores to $C000 went out of line through onRamWrite() and
+	// shouldMirror() only to be refused, STA ABS 1.19x and STA (ZP),Y 1.56x a
+	// real SuperCPU where the equivalent loads were 1.00x. The default of
+	// 0x10000 skips nothing above the floor, same as before the field existed.
+	// Same rule as the floor: a necessary condition derived in
+	// recomputeMirrorFloor() from the fields shouldMirror() tests.
+	u32 m_MirrorSpan = 0x10000u;
 	// Writes the floor rejected inline. The diagnostics in boot.cpp report
 	// m_WritesSkipped, which would otherwise lose its single largest component
 	// the moment those writes stopped reaching the sink; keeping the count
 	// exact costs one load-add-store and is worth 3 of the 46 saved.
 	u64 m_MirrorFloorSkipped = 0;
+	// Bytes the sink has physically put on the C64 bus. Here, and not in the
+	// sink's own class, because the pacer reads it (K553): each delivered
+	// byte is one bus cycle already spent in real time.
+	u64 m_BytesFlushed = 0;
+	// K553: would a write to this address be mirrored at all, whether or not
+	// it changes the byte? A real SuperCPU cannot tell an unchanged write from
+	// a changed one, so its posted-write slot is charged for both.
+	virtual bool mirrorsAddress( u16 addr ) const { return false; }
 	virtual void flush() = 0;
 	virtual u32  pendingBytes() { return 0; }
 	// K533: put the cell just written on the bus NOW. One physical write, no
@@ -129,6 +149,12 @@ public:
 	// Returns bytes delivered (0 or 1).
 	virtual u32  deliverCell( u16 addr, u8 value )
 	{ (void)addr; (void)value; return 0; }
+	// K552: a sprite pointer at ptrAddr was changed to select the 64-byte
+	// shape block at blockBase. Returns true when bytes of that block are
+	// still queued and the sink has taken responsibility for delivering the
+	// block and THEN the pointer; the caller must not publish the pointer.
+	virtual bool deferPointerForShape( u16 ptrAddr, u32 blockBase )
+	{ (void)ptrAddr; (void)blockBase; return false; }
 	// The physical VIC backing map changed after a $D011/$D018/$DD00 write.
 	// Implementations may re-queue the newly selected guest-shadow regions;
 	// timing-only or test sinks can ignore it.
@@ -224,8 +250,11 @@ public:
 	#undef SCPU_DIAG_WRITE_COUNTERS
 	#define SCPU_DIAG_WRITE_COUNTERS 1
 #endif
+// K553: 0 in the firmware (the paragraph above describes the K478 default).
+// Two load-add-store chains on every DRAM store, on an in-order core, for two
+// numbers only the status reports print.
 #ifndef SCPU_DIAG_WRITE_COUNTERS
-	#define SCPU_DIAG_WRITE_COUNTERS 1
+	#define SCPU_DIAG_WRITE_COUNTERS 0
 #endif
 #if SCPU_DIAG_WRITE_COUNTERS
 	#define SCPU_COUNT_WRITE( c ) ( (c)++ )
@@ -726,7 +755,15 @@ public:
 	// must be rebuilt -- a stale object would corrupt memory with no diagnostic.
 	IMirrorSink *m_Mirror;
 	u64  m_RamWrites;		// statistics; reported by boot.cpp, asserted by Tests/
-	u16  m_WriteNotifyPages = 0xFFFF;	// see the note on m_WriteBase
+	// K555: ONE BIT PER 1K BLOCK, not per 4K page. The sprite-pointer row is
+	// $x3F8-$x3FF of a 1K block, and with the power-on screen at $0400 its 4K
+	// page is page 0 -- so every zero-page and stack store took the
+	// out-of-line call into noteRAMWriteSideEffects to be told "no". Measured
+	// on the card against a real SuperCPU (K554, SCPUBENCH2): STA ZP 1.13x and
+	// INC ZP 1.15x where LDA ZP and STA ABS were 1.00x. Block 0 is $0000-$03FF
+	// and the row is in block 1, so they no longer share a bit. The test is
+	// the same four instructions with a 64-bit load.
+	u64  m_WriteNotifyPages = ~0ULL;	// see the note on m_WriteBase
 
 	// --- bank-0 read decode, resolved once per mapping change -------------
 	// MEASURED off the K449-era object with the project toolchain: ONE
@@ -1156,7 +1193,25 @@ public:
 			const u16 target = vicPhysicalAddress( a, physical );
 			if ( physical && ( !m_Mirror || m_Mirror->allowImmediateRamWrite( a ) ) )
 			{
-				if ( m_RAMUnderIOAccessible
+				// K552 (CODEX K551 review): the pointer jumps the queue, so
+				// the shape it selects must not still be sitting IN the
+				// queue -- a program that draws a new shape and then flips
+				// the pointer to it would have the real VIC fetch the block's
+				// previous contents until the drain caught up. When bytes of
+				// that block are pending the pointer does not jump: the sink
+				// delivers the block and then the pointer from its ordinary
+				// installments. Nothing is pending in the common case (shapes
+				// loaded long ago) and this is a two-word bitmap test.
+				//
+				// NOT a burst of the block here, which is the obvious form:
+				// 64 bus writes at an arbitrary raster position is a line of
+				// real time, and it put Metal Dust's intro split one line
+				// late in the frame its sprites are set up (host, frame 793).
+				if ( m_Mirror
+				     && m_Mirror->deferPointerForShape(
+				            a, ( (u32)a & 0xC000u ) + ( (u32)v << 6 ) ) )
+					{}
+				else if ( m_RAMUnderIOAccessible
 				     && target >= 0xD000 && target <= 0xDFFF )
 					m_C64->writeRAM( target, delivered );
 				else
@@ -1285,7 +1340,7 @@ public:
 	__attribute__((always_inline)) inline void mirrorRamWrite( u16 a, u8 v )
 	{
 		if ( !m_Mirror ) return;
-		if ( (u32)a < m_Mirror->m_MirrorFloor )
+		if ( (u32)a - m_Mirror->m_MirrorFloor >= m_Mirror->m_MirrorSpan )
 		{
 			SCPU_COUNT_WRITE( m_Mirror->m_MirrorFloorSkipped );
 			return;
@@ -1375,7 +1430,7 @@ public:
 				//   stepInner              0x6340 -> 0x633c, so the -Os dispatch unit
 				//                           and its L1I footprint are untouched
 				if ( __builtin_expect(
-				         ( ( m_WriteNotifyPages >> wpage ) & 1u ) == 0u, 1 ) )
+				         ( ( m_WriteNotifyPages >> ( (u32)a >> 10 ) ) & 1u ) == 0u, 1 ) )
 				{
 					*slot = v;
 					return;
@@ -1420,6 +1475,35 @@ public:
 	// as soon as an event appears, so only one instruction's events accumulate.
 	bool m_IOStretchEnable = true;			// config IO_STRETCH
 	bool m_MirrorStretchEnable = false;		// config MIRROR_STRETCH
+	// --- K553: MIRROR_PACE -------------------------------------------------
+	// Measured on a real SuperCPU (Tools/bench/scpubench2, page 2): back to
+	// back writes into mirrored RAM take exactly ONE C64 cycle each, changed
+	// or not; the same write followed by 40 cycles of other work costs nothing
+	// extra. One posted slot. Here that is kept in REAL time only: the guest's
+	// cycle ledger is untouched and the pacer is handed extra debt to wait out.
+	// The bytes the write buffer later delivers cost real time of their own,
+	// so each delivered byte pays for one slot; the cap is how many unpaid
+	// slots are tolerated before the wait becomes real. 0 = off.
+	u32 m_MirrorPaceCap = 0;			// config MIRROR_PACE, C64 cycles
+	u64 m_MirrorPaceFreeAt = 0;			// slot free at, on the pace clock
+	u64 m_MirrorPaceLag = 0;			// pace clock = m_EmuCycles + this
+	u64 m_MirrorPaceSeenDelivered = 0;
+	s64 m_MirrorPaceBalance = 0;		// CPU cycles: + paid ahead, - unpaid
+	u64 m_MirrorPaceWaitCycles = 0;		// statistics: handed to the pacer
+	u64 m_MirrorPaceCoveredCycles = 0;	// statistics: covered by deliveries
+	u32 mirrorPaceCharge( u32 writes, u32 nCycles, u64 perC64 );
+	// --- K553: TURBO_CREDIT ------------------------------------------------
+	// In turbo a late settle used to forgive ALL of its lag, so every batch of
+	// instructions that ran slower than 20MHz lost that time for good while
+	// every faster batch waited: the achieved rate was the minimum, not the
+	// mean. Up to this many C64 cycles of lag are now carried to the next
+	// settle -- but never across a physical bus access, an interrupt entry or
+	// a mirror delivery, where the old forgiveness is what every raster
+	// placement was tuned with. 0 = off.
+	u32  m_TurboCreditCycles = 0;		// config TURBO_CREDIT, C64 cycles
+	bool m_TurboCreditBlock = false;
+	u64  m_TurboCreditSeenDelivered = 0;
+	u64  m_TurboCreditEntries = 0;		// statistics
 	bool m_PostedWriteTimingEnable = false;	// VIDEO_MODE 1, no physical mirror
 
 	// --- the emulated BA stall --------------------------------------------
@@ -1469,7 +1553,8 @@ public:
 	{
 		BUS_EVENT_IO = 1,
 		BUS_EVENT_CIA_WRITE,
-		BUS_EVENT_MIRROR_WRITE
+		BUS_EVENT_MIRROR_WRITE,
+		BUS_EVENT_MIRROR_PACE		// K553, see mirrorPaceCharge
 	};
 	static const u32 BUS_EVENT_CAPACITY = 32;
 	u8   m_BusEvents[ BUS_EVENT_CAPACITY ];
@@ -1797,6 +1882,17 @@ public:
 	// bytes at those two addresses are the RAM cells underneath. A stash
 	// must not read the port and a fetch must not rebank the machine.
 	u8 dmaRead8( u16 a ) { return a <= 1 ? m_RAM[ a ] : read8( a ); }
+	// K552 (CODEX K551 review): a DMA device held the bus for this many C64
+	// cycles. The processor was stopped but the machine was not: raster, CIA
+	// timers and everything else that counts cycles moved on. m_EmuCycles is
+	// in CPU-rate cycles, hence the factor. The pacer then spends the real
+	// time, which is right -- the real unit freezes the CPU for exactly that
+	// long -- and nothing was spent on the bus by the transfer itself (its
+	// writes are queued like any other).
+	void chargeDMACycles( u32 c64Cycles )
+	{
+		m_EmuCycles += (u64)c64Cycles * effectiveCIAFactor();
+	}
 	void dmaWrite8( u16 a, u8 v )
 	{
 		if ( a <= 1 ) { mirrorRamWrite( a, v ); m_RAM[ a ] = v; }
@@ -1830,6 +1926,7 @@ public:
 	inline void tickFast( u32 nCycles )
 	{
 		m_EmuCycles += nCycles;
+		u32 paceDebt = 0;		// K553: real time owed, not guest cycles
 		if ( m_PendingFastHalfCycles )
 		{
 			if ( m_IOStretchEnable && effectiveCIAFactor() > 1 )
@@ -1875,9 +1972,11 @@ public:
 			u64 mirrorExtra = 0;
 			if ( perC64 > 1 )
 			{
+				u32 paceWrites = 0;
 				for ( u32 i = 0; i < m_BusEventCount; i++ )
 				{
 					const BusTimingEvent event = (BusTimingEvent)m_BusEvents[ i ];
+					if ( event == BUS_EVENT_MIRROR_PACE ) { paceWrites++; continue; }
 					if ( event == BUS_EVENT_MIRROR_WRITE )
 					{
 						if ( !m_MirrorStretchEnable
@@ -1901,6 +2000,7 @@ public:
 						continue;
 					}
 
+					m_TurboCreditBlock = true;		// K553: a physical access
 					// Any real I/O access first drains the posted write buffer.
 					// With I/O stretch disabled the physical access itself already
 					// consumed the wall-clock interval, so simply mark the slot free;
@@ -1931,6 +2031,19 @@ public:
 						ioExtra += perC64;
 					}
 				}
+				if ( paceWrites )
+				{
+					paceDebt = mirrorPaceCharge( paceWrites, nCycles, perC64 );
+					// K556 (CODEX review of K553): the stall is ELAPSED TIME,
+					// so it has to reach the C64 clock as well as the pacer. It
+					// went to the pacer alone, and a CIA2 one-shot armed for
+					// 100 C64 cycles across a run of paced stores was
+					// delivered at 185: the timer's deadline is counted on
+					// m_EmuCycles, which never saw the wait. The CPU's own
+					// instruction ledger (CW65C816::m_Cycles) is a different
+					// counter and still does not.
+					m_EmuCycles += paceDebt;
+				}
 			}
 			m_BusEventCount = 0;
 			m_PostedWritePending = false;
@@ -1946,7 +2059,7 @@ public:
 		if ( nCycles > m_MaxTickChunk )
 			m_MaxTickChunk = nCycles;
 		if ( m_IntCredit < 0x100000 )
-			m_IntCredit += nCycles;
+			m_IntCredit += nCycles + paceDebt;
 
 		// A timer armed during the instruction just ticked gets its deadline
 		// anchored NOW, with that instruction's cycles included: this is the
@@ -2036,7 +2149,7 @@ public:
 		if ( m_HostPerEmuQ16 == 0 || !m_C64 )
 			return;
 
-		m_PacingDebtCycles += nCycles;
+		m_PacingDebtCycles += nCycles + paceDebt;
 
 		if ( !iecActive && m_PacingDebtCycles < (u64)m_PacingCheckCycles )
 			return;
@@ -2333,6 +2446,7 @@ public:
 	static const u64 SCPU_CIA2_POLL_WINDOW = 4000000;
 	bool m_CIA2PollFine = true;			// config CIA2_POLL_FINE
 	bool m_CIA2ICRPolled = false;
+	bool m_CIA2ICRSeen = false;			// K553: one read seen, not yet polling
 	u64  m_CIA2ICRReadAt = 0;
 	u64  m_CIA2ICRPollReads = 0, m_CIA2ICRPollArms = 0;
 	bool m_SynthNMIActive = false;		// synthetic level; falls on ICR read/mask clear
@@ -2410,6 +2524,7 @@ public:
 	{
 		m_NMITraceTakeAt = ciaNow();
 		m_NMITraceTakeGen = m_NMITraceGen;
+		m_TurboCreditBlock = true;		// K553
 	}
 	// Stamps as microseconds since the arm, or 0xFFFFFFFF for "never happened
 	// for this arm".
@@ -3014,17 +3129,17 @@ private:
 		rebuildWriteNotify();
 	}
 
-	// writeFast's gate for noteRAMWriteSideEffects: the set of 4K pages in
+	// writeFast's gate for noteRAMWriteSideEffects: the set of 1K blocks (K555; 4K pages before) in
 	// which either of that function's two address tests can possibly fire.
 	// Called from updateSpritePtrBase() directly above, which is the single
 	// assignment site every mover of the pointer row goes through -- see the
 	// input list on m_WriteNotifyPages.
 	//
-	// Bit 15 is unconditional, which is what makes m_FF00Hook a non-input and
+	// The top bit (63 since K555) is unconditional, which is what makes m_FF00Hook a non-input and
 	// also absorbs the 0xFFFFFFFF "no reachable row" sentinel: shifted down by
 	// 12 and masked to 4 bits it IS 15, so the sentinel needs no branch here.
 	// The row is $xxx3F8-$xxx3FF within a 1K block, so it can never straddle
-	// two 4K pages and one bit is the exact test, not an approximation.
+	// two blocks and one bit is the exact test, not an approximation.
 	//
 	// The watched-write slots add their pages here, which is the whole of the
 	// forensics hook's hot-path cost: writeFast's existing test is unchanged
@@ -3037,14 +3152,18 @@ private:
 	{
 		if ( !WRITE_NOTIFY_CACHE )
 		{
-			m_WriteNotifyPages = 0xFFFF;
+			m_WriteNotifyPages = ~0ULL;
 			return;
 		}
-		u32 pages = 0x8000u | ( 1u << ( ( m_SpritePtrBase >> 12 ) & 0x0Fu ) );
+		// K555: 1K blocks. Bit 63 ($FC00-$FFFF) is the unconditional one now:
+		// it holds $FF00 and is where the 0xFFFFFFFF sentinel lands
+		// ((0xFFFFFFFF >> 10) & 63 == 63). The row is 8 bytes at $x3F8 of a 1K
+		// block, so one bit is still the exact test.
+		u64 pages = ( 1ULL << 63 ) | ( 1ULL << ( ( m_SpritePtrBase >> 10 ) & 0x3Fu ) );
 		for ( u32 i = 0; i < 2; i++ )
 			if ( m_WatchAddr[ i ] <= 0xFFFF )
-				pages |= 1u << ( ( m_WatchAddr[ i ] >> 12 ) & 0x0Fu );
-		m_WriteNotifyPages = (u16)pages;
+				pages |= 1ULL << ( ( m_WatchAddr[ i ] >> 10 ) & 0x3Fu );
+		m_WriteNotifyPages = pages;
 	}
 	bool m_HaveCIA2PortARead;
 	bool m_HaveCIA2DDRA;

@@ -792,3 +792,60 @@ TEST( machine_reu_dma_at_the_cpu_port_addresses_does_not_touch_the_port )
         CHECK_EQ(mem.dmaRead8(0x0001), (u8)0x00);
     }
 }
+
+// K552 (CODEX K551 review): the controller is deselected during its own DMA.
+TEST( machine_reu_dma_over_its_own_registers_does_not_touch_them )
+{
+    for (u32 core = SCPU_CORE_6502; core <= SCPU_CORE_65816; ++core) {
+        REUResetMachine f(static_cast<SCPUCoreType>(core));
+        CHECK(f.initialized);
+        if (!f.initialized) continue;
+        CC64Memory &mem = f.machine->memory();
+        f.machine->reu().poke(0x1234, 0xC7);
+        f.program(0x91);                 // leaves the completion IRQ pending
+        CHECK(mem.irqFast());
+        // Stash one byte whose C64 address is the status register.
+        mem.write8(0xDF09, 0);
+        mem.write8(0xDF02, 0x00); mem.write8(0xDF03, 0xDF);
+        mem.write8(0xDF04, 0x00); mem.write8(0xDF05, 0x40); mem.write8(0xDF06, 0);
+        mem.write8(0xDF07, 1); mem.write8(0xDF08, 0);
+        mem.write8(0xDF01, 0x90);
+        CHECK(mem.irqFast());
+        CHECK_EQ(mem.read8(0xDF00) & 0x80, 0x80);
+        CHECK(!mem.irqFast());
+        // Fetch one byte onto the C64 address register, with autoload: the
+        // shadow it reloads from must still be what the program wrote.
+        f.machine->reu().poke(0x4100, 0x55);
+        mem.write8(0xDF02, 0x02); mem.write8(0xDF03, 0xDF);
+        mem.write8(0xDF04, 0x00); mem.write8(0xDF05, 0x41); mem.write8(0xDF06, 0);
+        mem.write8(0xDF07, 1); mem.write8(0xDF08, 0);
+        mem.write8(0xDF01, 0xB1);
+        CHECK_EQ(mem.read8(0xDF02), (u8)0x02);
+        CHECK_EQ(mem.read8(0xDF03), (u8)0xDF);
+    }
+}
+
+// K552 (CODEX K551 review): a transfer holds the bus one C64 cycle per byte
+// (two for a swap) and the machine's clock must show it.
+TEST( machine_reu_transfer_time_reaches_the_c64_clock )
+{
+    for (u32 core = SCPU_CORE_6502; core <= SCPU_CORE_65816; ++core) {
+        for (u32 swap = 0; swap < 2; ++swap) {
+            REUResetMachine f(static_cast<SCPUCoreType>(core));
+            CHECK(f.initialized);
+            if (!f.initialized) continue;
+            CC64Memory &mem = f.machine->memory();
+            mem.write8(0xDF02, 0x00); mem.write8(0xDF03, 0x40);
+            mem.write8(0xDF04, 0x00); mem.write8(0xDF05, 0x00); mem.write8(0xDF06, 0);
+            mem.write8(0xDF07, 0x00); mem.write8(0xDF08, 0x10);   // 4096 bytes
+            mem.write8(0xDF09, 0); mem.write8(0xDF0A, 0);
+            const u64 before = mem.emuNow();
+            mem.write8(0xDF01, swap ? 0x92 : 0x90);
+            const u64 elapsed = mem.emuNow() - before;
+            const u64 want = swap ? 8192u : 4096u;
+            CHECK(elapsed >= want);
+            CHECK(elapsed < want + 64);
+            CHECK_EQ(f.machine->reu().lastTransferCycles(), (u32)want);
+        }
+    }
+}

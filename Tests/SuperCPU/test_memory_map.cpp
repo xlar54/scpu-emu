@@ -1062,15 +1062,20 @@ TEST( bank0_write_notify_pages_cover_every_sprite_pointer_row )
 			{
 				// Bisected off: every page notifies, which is the K451
 				// behaviour and the correct shape for that build.
-				CHECK_EQ( f.bank0.m_WriteNotifyPages, 0xFFFFu );
+				CHECK( f.bank0.m_WriteNotifyPages == ~0ULL );
 				continue;
 			}
 			// EXACT, not just "the bit is set": the fail-safe default is
 			// 0xFFFF, which would satisfy a bit test while saying nothing.
 			// Bit 15 is in the expected value because it is unconditional,
 			// which is what makes the REU hook a non-input.
-			CHECK_EQ( f.bank0.m_WriteNotifyPages,
-			          0x8000u | ( 1u << ( base >> 12 ) ) );
+			// K555: one bit per 1K block; bit 63 is the unconditional one.
+			CHECK( f.bank0.m_WriteNotifyPages
+			       == ( ( 1ULL << 63 ) | ( 1ULL << ( base >> 10 ) ) ) );
+			// And the point of the finer grain: with the row anywhere but
+			// block 0, zero page and the stack do not notify.
+			if ( ( base >> 10 ) != 0 )
+				CHECK( ( f.bank0.m_WriteNotifyPages & 1ULL ) == 0 );
 		}
 	}
 }

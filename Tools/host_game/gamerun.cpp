@@ -520,6 +520,7 @@ int main( int argc, char **argv )
 	g_CPU = cpu;
 	g_Mem = &scpu.memory();
 	atexit( []{ printf( "poller until frame %llu of %llu; ", (unsigned long long)g_SCPU->m_PollHeavyUntil, (unsigned long long)g_SCPU->m_FramesRun ); printf( "\n" ); } );
+	atexit( []{ printf( "sprite pointers held for their shape: %llu (%llu shape bytes)\n", (unsigned long long)g_WB->m_PtrHeld, (unsigned long long)g_WB->m_PtrShapeBytes ); } );
 	atexit( []{ printf( "pollcap: bytes=%u capped-opportunities=%llu\n", g_SCPU->m_MirrorPollCap, (unsigned long long)g_SCPU->m_PollCapOpportunities ); } );
 	atexit( []{ for ( int k = 0; k < 2; k++ ) { printf( "$D011 %s written at bus raster line:", k ? "text" : "bitmap" ); for ( int l = 0; l < 320; l++ ) if ( g_D011Line[ k ][ l ] ) printf( " %d:%u", l, g_D011Line[ k ][ l ] ); printf( "\n" ); } } );
 	atexit( []{ printf( "cia2 counter resumes (K539 path): %llu, synth NMIs %llu\n", (unsigned long long)g_Mem->m_CIA2CountResumes, (unsigned long long)g_Mem->m_SynthNMIsDelivered ); } );
@@ -664,6 +665,7 @@ int main( int argc, char **argv )
 	int verdict = 0;	// 0 ran to the frame limit, 1 refused, 2 no progress, 3 STP
 	// Mirror delivery accounting, per frame and over the flying stretch.
 	u64 accBefore = scpu.writeBuffer().m_WritesAccepted;
+	u64 psBefore = 0;
 	u64 delBefore = bus.m_Writes + bus.m_BurstWrites;
 	u64 flyAcc = 0, flyDel = 0; u32 flyFrames = 0, flyPendMax = 0, flyFlipsBefore = 0; u64 flyFlipSumBefore = 0;
 	u32 pendMaxFrame = 0;

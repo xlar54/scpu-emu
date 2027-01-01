@@ -191,6 +191,16 @@ __attribute__((always_inline))
 inline void CW65C816::preciseTimelineBeforeAccess( u32 addr, bool write )
 {
 	if ( !__builtin_expect( m_PreciseAccessTimeline, false ) ) return;
+	// K553: only $D000-$D03F of bank 0 can be a placed VIC access (see
+	// CC64Memory::preciseVICCycleAccess, the fast bus's only answer). For any
+	// other address the armed hook does exactly one thing, count the cycle,
+	// so LDA/STA/INC abs on ordinary memory no longer pay a call and a
+	// capability query per access. Other buses keep the full hook.
+	if ( m_FastBus && ( addr & ( SCPU_ADDR_MASK & ~0x3Fu ) ) != 0x00D000u )
+	{
+		++m_PreciseAccessCycle;
+		return;
+	}
 	preciseTimelineBeforeAccessArmed( addr, write );
 }
 
@@ -280,6 +290,23 @@ void CW65C816::preciseTimelineBeforeAccessArmed( u32 addr, bool write )
 
 inline u8 CW65C816::fetch8()
 {
+	// K553: the generic path's operand bytes come through the same window the
+	// fast switch uses (see f8W in w65c816.cpp, whose precise-timeline rule
+	// this repeats): cycles 2 and 3 only advance the access counter, anything
+	// later gives the window up and takes the full path.
+	if ( m_IPLeft )
+	{
+		if ( __builtin_expect( m_PreciseAccessTimeline, false ) )
+		{
+			if ( m_PreciseAccessCycle >= 3 ) { m_IPLeft = 0; goto full; }
+			++m_PreciseAccessCycle;
+		}
+		m_IPLeft--;
+		m_FastBus->noteWindowRead();
+		m_PC = (u16)( m_PC + 1 );
+		return *m_IP++;
+	}
+full:
 	u8 v = busRead8( ( (u32)m_PBR << 16 ) | m_PC );
 	m_PC = (u16)( m_PC + 1 );		// wraps within the bank; PBR unchanged
 	return v;

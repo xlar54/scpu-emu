@@ -4023,6 +4023,10 @@ void scpuBootRun( CLogger *logger )
 	superCPU.memory().m_IECTimedAlign = ( cfgIECTimedAlign != 0 );	// K529
 	superCPU.memory().m_CIA2PollFine = ( cfgCIA2PollFine != 0 );	// K532
 	superCPU.setMirrorPollCap( (u32)cfgMirrorPollCap );	// K544
+	superCPU.setMirrorPace( (u32)cfgMirrorPace );		// K553
+	superCPU.setTurboCredit( (u32)cfgTurboCredit );		// K553
+	logger->Write( "SCPU", LogNotice, "pacing: mirror-pace=%d turbo-credit=%d",
+	               cfgMirrorPace, cfgTurboCredit );
 	logger->Write( "SCPU", LogNotice,
 	               "mirror in-picture: chunk=%d irq-yield=%s active-ahead=%s",
 	               cfgMirrorDisplayChunk,

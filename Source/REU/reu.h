@@ -74,6 +74,8 @@ public:
 	virtual ~IREUHost() {}
 	virtual u8   reuHostRead( u16 addr ) = 0;
 	virtual void reuHostWrite( u16 addr, u8 value ) = 0;
+	// K552: the transfer held the bus for this many C64 cycles.
+	virtual void reuHostElapsed( u32 c64Cycles ) { (void)c64Cycles; }
 };
 
 class CREU
@@ -193,6 +195,7 @@ private:
 
 	// True once a command has armed a transfer that is waiting for $FF00.
 	bool m_PendingFF00;
+	bool m_InTransfer;		// K552: own registers are deselected during DMA
 
 	u64 m_Transfers;
 	u64 m_BytesMoved;

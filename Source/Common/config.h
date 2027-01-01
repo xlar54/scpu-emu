@@ -29,7 +29,7 @@
 #define _config_h
 
 
-#define TIMING_NAMES 69
+#define TIMING_NAMES 71
 const char timingNames[][32] = {
 	"WAIT_FOR_SIGNALS", 
 	"WAIT_CYCLE_READ", 
@@ -281,6 +281,13 @@ const char timingNames[][32] = {
 	// K544: byte cap on every mirror installment while a turbo program is
 	// polling $D011/$D012 for a raster line. Default 20; exact 0 = off.
 	"MIRROR_POLL_CAP",
+	// K553: real-time pacing of mirrored RAM writes (one posted slot, as
+	// measured on a real SuperCPU). Value = unpaid slots tolerated, in C64
+	// cycles. Default 32; exact 0 = off.
+	"MIRROR_PACE",
+	// K553: C64 cycles of turbo lag carried to the next pacer settle instead
+	// of being forgiven. Default 4; exact 0 = off.
+	"TURBO_CREDIT",
 };
 
 // A missing comma between two entries concatenates the literals, silently
@@ -429,6 +436,8 @@ extern int cfgCIA1ReadConfirm;		// K527, default 1
 extern int cfgRAMDump;				// K528, default 0
 extern int cfgCIA2PollFine;		// K532, default 1
 extern int cfgMirrorPollCap;		// K544, default 20
+extern int cfgMirrorPace;			// K553, default 32
+extern int cfgTurboCredit;			// K553, default 4
 extern int cfgIECTimedAlign;		// K529, default 1
 extern int cfgIRQRingDetail;	// K520, default 0
 

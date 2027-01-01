@@ -740,6 +740,10 @@ void CSuperCPU::reset()
 	// policy. Do not override it out of band: the value reported at $D0B3/$D0B4
 	// and the policy actually used by the buffer must remain the same state.
 	m_WriteBuffer.resetStats();
+	// K557 (CODEX): resetStats() has just zeroed the delivery counter the
+	// pacer baselines were taken from in m_Memory.reset(); take them again.
+	m_Memory.m_MirrorPaceSeenDelivered = m_WriteBuffer.m_BytesFlushed;
+	m_Memory.m_TurboCreditSeenDelivered = m_WriteBuffer.m_BytesFlushed;
 
 	// K542: the registers just returned to their power-on speed, but the
 	// memory layer still held the previous program's rate (and the clock
