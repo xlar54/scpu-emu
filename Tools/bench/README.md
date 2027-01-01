@@ -112,12 +112,11 @@ slow first row was a one-off.
 
 ## Build
 
-    64tass -o scpubench.prg scpubench.asm
-    64tass -o scpuanim.prg scpuanim.asm
-    64tass -o scpubench2.prg scpubench2.asm
+    64tass -o scpumark.prg scpumark.asm
 
-`common.asm` holds the timer, decimal print and SuperCPU register helpers.
-`scpubench.d64` carries all three programs.
+`common.asm` holds the timer, decimal print and SuperCPU register helpers;
+`bench2_tests.asm` and `anim_tests.asm` hold the measured code.
+`scpumark.d64` carries the program.
 
 ## Reference: VICE xscpu64, NTSC
 
