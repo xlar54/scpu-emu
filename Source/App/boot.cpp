@@ -877,6 +877,12 @@ static void scpuUpdateVideoSelection( CSuperCPU *scpu );
 // (or a timeout) it saves the usual runtime capture plus autobench.txt and
 // reboots; the text file's presence makes the next boot an ordinary one.
 // Delete autobench.txt on the PC to arm it again.
+// OFF in every build unless this is set to 1 (Scott, K574: release builds must
+// not run tests on their own). With 0 both call sites are dead code, so the
+// compiler drops the runner and its buffers entirely.
+#ifndef SCPU_AUTOBENCH
+#define SCPU_AUTOBENCH 0
+#endif
 #define SCPU_AUTOBENCH_TXT  "SD:SCPU/autobench.txt"
 // Up to two programs, run one after the other: autobench.prg leaves two pages
 // (a key between them), autobench2.prg leaves one. Both return to BASIC.
@@ -1081,7 +1087,7 @@ static bool scpuAutoBenchFrame( CSuperCPU *scpu )
 static bool scpuCheckButton( void *ctx )
 {
 	CSuperCPU *scpu = (CSuperCPU *)ctx;
-	if ( scpu && scpuAutoBenchFrame( scpu ) )
+	if ( SCPU_AUTOBENCH && scpu && scpuAutoBenchFrame( scpu ) )
 	{
 		scpuSnapshotResetDiagnostic( scpu );
 		const SCPURuntimeResult runtime = s_ResetDiagnostic.runtime;
@@ -4073,7 +4079,7 @@ void scpuBootRun( CLogger *logger )
 
 	const bool chargenLoaded =
 		loadROMFile( logger, SCPU_ROM_DIR "chargen.rom", romBuffer, C64_CHARROM_SIZE );
-		scpuAutoBenchLoad( logger );		// K567
+		if ( SCPU_AUTOBENCH ) scpuAutoBenchLoad( logger );		// K567; off by default (K574)
 	if ( chargenLoaded )
 		superCPU.setCharROM( romBuffer );
 

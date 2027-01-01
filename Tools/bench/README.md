@@ -390,6 +390,9 @@ other layout: W D020 2.40, PLASMA 281.4). Mario and Metal Dust fine on both.
 
 ## Unattended runs
 
+This is compiled OUT by default: set `SCPU_AUTOBENCH` to 1 in
+`Source/App/boot.cpp` and rebuild to use it. Release builds never run it.
+
 The firmware can run these programs itself and save the screens to the Pi card,
 so nobody has to load, type or photograph anything. On the Pi card:
 
