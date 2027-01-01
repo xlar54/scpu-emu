@@ -928,8 +928,12 @@ prrow   ldy #0
         jmp prrow
 +       rts
 
-; copy the animation block to AHI (whole pages; the overrun stops at $4786,
-; short of the animation variables)
+; copy the animation block to AHI in whole pages. (The first version wrote
+; `#>(aend - astore) + 1`, which 64tass reads as the high byte of the sum: six
+; pages, so the last 132 bytes -- the plasma's character and colour tables and
+; the end of the pixel masks -- stayed zero and PLASMA ran invisibly and fast.)
+APAGES  = (aend - astore + 255) / 256
+        .cerror AHI + APAGES * 256 > xs + 40, "the copy overruns the animation variables"
 copyhi  lda #<astore
         sta tp
         lda #>astore
@@ -938,7 +942,7 @@ copyhi  lda #<astore
         sta rp
         lda #>AHI
         sta rp+1
-        ldx #>(aend - astore) + 1
+        ldx #APAGES
         ldy #0
 -       lda (tp),y
         sta (rp),y
