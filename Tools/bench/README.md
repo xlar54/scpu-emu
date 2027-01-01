@@ -1,17 +1,41 @@
 # SuperCPU 64 timing comparison
 
-Two programs to run on a real CMD SuperCPU 64 and on the Pi card, then compare
-line by line. Both time themselves with CIA2 timers A+B cascaded into a 32-bit
-PHI2 counter, so every figure is in C64 cycles and comes from real silicon on
-both machines.
+One program, `scpumark`, to run on a real CMD SuperCPU 64 and on the Pi card.
+It times itself with CIA2 timers A+B cascaded into a 32-bit PHI2 counter, so
+every figure is in C64 cycles and comes from real silicon on both machines.
 
-    LOAD"SCPUBENCH",8   then RUN     about half a minute
-    LOAD"SCPUANIM",8    then RUN     about ten seconds on a real card
+    LOAD"SCPUMARK",8   then RUN     about forty seconds, no keys needed
 
-Use the same C64, the same switch positions (Turbo, JiffyDOS as you normally
-run) and photograph each result screen.
+(`scpumark.d64` holds it; `scpumark.prg` is the bare program.) The screen is
+blank for the first half, then three animations run, then it stops on a
+SUMMARY page. SPACE steps through the pages, Q quits.
 
-## scpubench
+| Page | What it shows |
+|---|---|
+| SUMMARY | seven headline figures, each beside the real card's figure and as a percentage of it, and one overall score |
+| CPU | one instruction per row: raw cycles, `T` (time per instruction in 20 MHz ticks) and `N` (the documented cycle count). `T` = `N` on an ideal machine |
+| BUS | everything that touches the C64: screen and colour RAM, VIC, CIA, SuperCPU registers |
+| DISPLAY | PLASMA, SCROLL and BITMAP, 1024 frames each, in cycles and frames a second |
+
+The summary rows: CPU SPEED is 20 MHz x documented cycles / measured time over
+the twenty instruction rows (SuperRAM left out); SCREEN WRITE and COLOUR WRITE
+are C64 cycles per changed write to `$0400` and `$D800`; VIC/CIA ACCESS is the
+mean of R D012, W D020 and R DC01 in C64 cycles; the three animation rows are
+frames a second. The REAL column is the NTSC CMD SuperCPU 64 measured in this
+file; the animation percentages compare cycles, so they hold on PAL too.
+
+Use the same C64 and the same switch positions (Turbo, JiffyDOS as you
+normally run) on both machines.
+
+`scpumark` replaces three earlier programs -- `scpubench`, `scpubench2` and
+`scpuanim` -- whose sources are in git history up to commit 19b7881. Its CPU
+and BUS pages are scpubench2's two pages and its DISPLAY page is scpuanim,
+assembled from the same source at the same addresses (a loop branch or an
+indexed read that crosses a page costs a cycle), so every scpubench2 and
+scpuanim figure below compares directly with a scpumark run. The sections
+that follow describe those programs and record their results.
+
+## scpubench (retired; not part of scpumark)
 
 21 fixed workloads, each run with the display on and again with it blanked.
 
@@ -396,14 +420,14 @@ This is compiled OUT by default: set `SCPU_AUTOBENCH` to 1 in
 The firmware can run these programs itself and save the screens to the Pi card,
 so nobody has to load, type or photograph anything. On the Pi card:
 
-- copy `scpubench2.prg` to `SCPU/autobench.prg` and `scpuanim.prg` to
-  `SCPU/autobench2.prg`;
+- copy `scpumark.prg` to `SCPU/autobench.prg`;
 - delete `SCPU/autobench.txt`.
 
-Power on. Eight seconds after BASIC is up the firmware pokes the first program
-into memory, types RUN, records each finished page, presses the key between
-pages, runs the second program, writes `SCPU/autobench.txt` plus the usual
-reset capture, and resets. The next boot is an ordinary one and turns the
+Power on. Eight seconds after BASIC is up the firmware pokes the program into
+memory, types RUN, records the summary and then each detail page (pressing
+SPACE between them), writes `SCPU/autobench.txt` plus the usual reset capture,
+and resets. (A second program in `SCPU/autobench2.prg`, one result screen, is
+run afterwards if present.) The next boot is an ordinary one and turns the
 border green to say the report is complete. A run whose report did not reach
 the card is retried up to three times and never shows green.
 

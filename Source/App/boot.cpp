@@ -884,12 +884,13 @@ static void scpuUpdateVideoSelection( CSuperCPU *scpu );
 #define SCPU_AUTOBENCH 0
 #endif
 #define SCPU_AUTOBENCH_TXT  "SD:SCPU/autobench.txt"
-// Up to two programs, run one after the other: autobench.prg leaves two pages
-// (a key between them), autobench2.prg leaves one. Both return to BASIC.
+// Up to two programs, run one after the other: autobench.prg is scpumark
+// (a summary and three detail pages, SPACE between them); autobench2.prg, if
+// present, leaves one screen.
 #define SCPU_AUTOBENCH_SLOTS 2
 static const char *const s_AutoName[ SCPU_AUTOBENCH_SLOTS ] =
 	{ "SD:SCPU/autobench.prg", "SD:SCPU/autobench2.prg" };
-static const u32 s_AutoSlotPages[ SCPU_AUTOBENCH_SLOTS ] = { 2, 1 };
+static const u32 s_AutoSlotPages[ SCPU_AUTOBENCH_SLOTS ] = { 4, 1 };	// scpumark: summary + 3 detail pages
 static u8   s_AutoPRG[ SCPU_AUTOBENCH_SLOTS ][ 16384 ];
 static u32  s_AutoPRGLen[ SCPU_AUTOBENCH_SLOTS ] = { 0, 0 };
 static bool s_AutoArmed = false;
@@ -1061,7 +1062,9 @@ static bool scpuAutoBenchFrame( CSuperCPU *scpu )
 		for ( u32 i = 0; i < 1000; i++ ) hash = ( hash ^ ( scr[ i ] & 0x7F ) ) * 16777619u;	// & 0x7F: the BASIC cursor blinks bit 7
 		if ( hash == s_AutoHash ) s_AutoStable++; else { s_AutoStable = 0; s_AutoHash = hash; }
 	}
-	if ( ( !busy && s_AutoSawBusy && s_AutoStable >= 90 ) || timeout )
+	// Only a program's FIRST page follows a measurement; its later pages are
+	// just the next screen after a key.
+	if ( ( !busy && ( s_AutoSawBusy || s_AutoPages > 0 ) && s_AutoStable >= 90 ) || timeout )
 	{
 		scpuAutoDumpScreen( scpu );
 		s_AutoPages++;
